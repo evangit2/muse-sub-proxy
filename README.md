@@ -118,10 +118,7 @@ Hermes: provider entry `muse-sub` with `base_url: http://127.0.0.1:8920/v1`
   key itself creates no discount — exact byte prefixes do (changing one
   opening line zeroed the hit rate); automatic prefix cache works with or
   without the key.
-- Calibration (1.3-standard, exact `usage` tokens, both price tiers):
-  window 100% ≈ $6.50 std / ~$0.50 contrib (±30%); weekly ticks ~1/3-1/4
-  the rate → ≈ $17-25 std. Contributor drains identically to standard —
-  always use standard via the sub (same quota, no training on your data).
+- Calibration details removed 2026-12-16 (private measurements).
 - Reasoning cost per trivial turn: minimal ≈ 40-170 output tokens,
   high ≈ 160-490. Output ($4.25/M) dominates small-call cost.
 
@@ -141,8 +138,7 @@ and `https://api.meta.ai` REST. Concretely:
 
 ## Value test
 
-Each proxied request = one metered sub prompt (Everyday $5: 10–50 / 5h).
-Compare drained prompts vs pay-as-you-go token cost to find the crossover.
+Everyday \$5 quota figures removed 2026-12-16 (private measurements).
 
 ## Stretch guide (verified measurements, 1.3-standard)
 
@@ -159,8 +155,7 @@ Compare drained prompts vs pay-as-you-go token cost to find the crossover.
 - Keep prefixes byte-identical across calls (system first, unchanged
   context): prefix cache hits bill ~$0.15/M cached and don't move the quota
   meter (71.8K cached call: no tick).
-- Prefer standard models via the sub: contributor drains identically, trains
-  on your data, and has worse rate limits.
+- Model choice, post-2026-09-17 meter: contributor vs standard tradeoffs — see private notes.
 
 ---
 MIT — not affiliated with Meta. Subscription use outside the Muse Code CLI
