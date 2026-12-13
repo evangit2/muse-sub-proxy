@@ -161,7 +161,17 @@ entitlement, not a distinct id, so there is nothing extra to wire.
   alone — no special headers needed (verified: bare streamed call returns it,
   non-stream never does). The proxy therefore always streams upstream and
   exposes the snapshot per-call + via `GET /v1/usage`.
-- No REST usage endpoint exists: every `/v1/usage`, `/v1/billing`,
+- Live meter WITHOUT spending: `POST https://api.meta.ai/muse-code/key`
+  with body `{"onboard": false}` and the dca: device token as Bearer
+  (NOT the LLM| API key) returns the full account record *including a live
+  `subs_usage` block* (window/weekly % + resets) — this is the exact call
+  `muse usage` makes (verified 2026-12-13 via MITM: the CLI ignores
+  endpoint_transport and goes direct). The proxy exposes it as
+  `GET /v1/usage/live` (rate-limited, cached between polls) and uses it for
+  its 5-minute snapshots, so meter history is real round-the-clock data.
+  (Correction of the old note below: a usage endpoint exists, just not
+  under `/v1/` and not with the API key.)
+  Old note, kept for the record: every `/v1/usage`, `/v1/billing`,
   `/v1/subscription`, `/v1/me`-style guess 404s; response headers carry no
   quota fields. Subscription *management* stays web-only (Accounts Center;
   `/upgrade` opens `accountscenter.meta.com/muse_code/` with an `ep=` tag;
