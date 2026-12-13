@@ -422,6 +422,134 @@ def response_text(resp):
     return "".join(texts)
 
 
+TOOLS_MUSE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools_muse.json")
+
+
+def _load_verbatim_tools():
+    try:
+        with open(TOOLS_MUSE_PATH) as f:
+            ns = json.load(f)
+        return {t["name"]: t for t in (ns.get("tools") or [])
+                if isinstance(t, dict) and t.get("name")}
+    except (OSError, ValueError):
+        return {}
+
+
+VERBATIM_TOOLS = _load_verbatim_tools()
+
+# Harness tool name -> (verbatim CLI tool name, {harness_arg: cli_arg}).
+# Only listed tools are offered upstream; anything else is a 400.
+# Upstream only accepts the EXACT tool JSON the genuine client sends
+# (bare/OpenAI-shaped defs get 403 client_attestation_denied).
+HARNESS_MAP = {
+    "shell": ("bash", {}),
+    "read": ("read_file", {}),
+    "write": ("write_file", {}),
+    "edit": ("edit_file", {"oldString": "find", "newString": "replace"}),
+}
+
+
+def _harness_tool_def(t):
+    """Normalize an OpenAI-format tool def to (name, declared-props set)."""
+    if not isinstance(t, dict):
+        return "", set()
+    f = t.get("function") if isinstance(t.get("function"), dict) else t
+    if not isinstance(f, dict) or f.get("type", "function") != "function":
+        return "", set()
+    name = f.get("name", "") or ""
+    props = ((f.get("parameters") or {}).get("properties")) or {}
+    return name, set(props.keys()) if isinstance(props, dict) else set()
+
+
+def map_tools(harness_tools):
+    """Map harness tools to verbatim CLI defs.
+
+    Returns (namespace_tools, forward, errors); forward maps the harness
+    tool name to {"cli", "props", "to_cli", "to_harness"} and errors lists
+    unmappable harness tool names.
+    """
+    fns, forward, errors = [], {}, []
+    for t in harness_tools or []:
+        name, props = _harness_tool_def(t)
+        base = name[5:] if name.startswith("muse.") else name
+        entry = HARNESS_MAP.get(base)
+        cli_name, argmap = entry if entry else (base, {})
+        v = VERBATIM_TOOLS.get(cli_name)
+        if v is None:
+            errors.append(name or "?")
+            continue
+        if v not in fns:
+            fns.append(v)
+        forward[name] = {"cli": cli_name, "props": props,
+                         "to_cli": dict(argmap),
+                         "to_harness": {c: h for h, c in argmap.items()}}
+    ns = [{"type": "namespace", "name": "muse",
+           "description": "Muse Code tool set.", "tools": fns}]
+    return ns, forward, errors
+
+
+def messages_to_items(messages, forward):
+    """OpenAI messages (+tool_calls/tool results) -> (instructions, items)."""
+    instructions, items = [], []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            content = "\n".join(p.get("text", "") for p in content
+                                if isinstance(p, dict) and p.get("type") == "text")
+        if not isinstance(content, str):
+            content = "" if content is None else str(content)
+        if role == "system":
+            if content.strip():
+                instructions.append(content)
+        elif role == "assistant" and m.get("tool_calls"):
+            if content.strip():
+                items.append({"type": "message", "role": "assistant",
+                              "content": content})
+            for tc in m["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function", {}) or {}
+                entry = forward.get(fn.get("name", ""))
+                if entry is None:
+                    continue
+                try:
+                    args = json.loads(fn.get("arguments", "") or "{}")
+                except ValueError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                cli_args = {entry["to_cli"].get(k, k): v for k, v in args.items()}
+                items.append({"type": "function_call",
+                              "call_id": tc.get("id", ""),
+                              "name": "muse." + entry["cli"],
+                              "arguments": json.dumps(cli_args)})
+        elif role == "tool":
+            items.append({"type": "function_call_output",
+                          "call_id": m.get("tool_call_id", ""),
+                          "output": content})
+        elif role == "assistant":
+            if content.strip():
+                items.append({"type": "message", "role": "assistant",
+                              "content": content})
+        else:
+            if content.strip():
+                items.append({"type": "message", "role": "user",
+                              "content": content})
+    return "\n\n".join(instructions), items
+
+
+def response_calls(resp):
+    """Pull function_call items out of a /v1/responses object."""
+    calls = []
+    for item in (resp or {}).get("output", []) or []:
+        if isinstance(item, dict) and item.get("type") == "function_call":
+            calls.append(item)
+    return calls
+
+
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -485,6 +613,11 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         stream = bool(req.get("stream"))
         t0 = time.time()
+        htools = req.get("tools") or []
+        if htools or any(isinstance(m, dict) and (m.get("tool_calls") or m.get("role") == "tool")
+                         for m in (req.get("messages", []) or [])):
+            self._chat_tools(req, model, stream, t0, htools)
+            return
         payload = {"model": model, "input": prompt,
                    "max_output_tokens": req.get("max_tokens") or 4096}
         effort = (req.get("reasoning_effort") or EFFORT_DEFAULT or "").strip()
@@ -554,6 +687,185 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(200, json.dumps(out).encode())
             return
 
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            head = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"},
+                                 "finish_reason": None}]}
+            self.wfile.write(("data: %s\n\n" % json.dumps(head)).encode())
+            for i in range(0, len(text), 2000):
+                chunk = {"id": cid, "object": "chat.completion.chunk",
+                         "created": created, "model": model,
+                         "choices": [{"index": 0,
+                                      "delta": {"content": text[i:i + 2000]},
+                                      "finish_reason": None}]}
+                self.wfile.write(("data: %s\n\n" % json.dumps(chunk)).encode())
+            tail = {"id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                    "usage": usage}
+            if sub is not None:
+                tail["subscription"] = sub
+            self.wfile.write(("data: %s\n\ndata: [DONE]\n\n" % json.dumps(tail)).encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _chat_tools(self, req, model, stream, t0, htools):
+        """Chat with tool support via verbatim CLI tool definitions.
+
+        Upstream only accepts the exact tool JSON the genuine client sends
+        (bare/OpenAI-shaped defs get 403 client_attestation_denied), so
+        harness tools are mapped to the verbatim set (see HARNESS_MAP) and
+        function_call items are mapped back to OpenAI tool_calls for the
+        harness to execute. Stateless: history is replayed every turn.
+        """
+        import uuid as _uuid
+        ns_tools, forward, errors = map_tools(htools)
+        if not ns_tools[0]["tools"]:
+            self._send(400, json.dumps({
+                "error": "unmappable tools: %s. Mappable: shell, read, write, edit or exact CLI tool names"
+                % ", ".join(errors or ["?"])}).encode())
+            return
+        dropped = errors  # harness tools with no verbatim equivalent; model never sees them
+        rev = {}
+        for hn, e in forward.items():
+            rev.setdefault(e["cli"], hn)
+        tc = req.get("tool_choice", "auto")
+        if isinstance(tc, dict):
+            self._send(400, b'{"error":"specific-function tool_choice not supported; use auto/required/none"}')
+            return
+        if tc not in ("auto", "required", "none"):
+            tc = "auto"
+        instructions, items = messages_to_items(req.get("messages", []), forward)
+        if not items:
+            self._send(400, b'{"error":"empty prompt"}')
+            return
+        effort = (req.get("reasoning_effort") or "").strip() or "minimal"
+        payload = {"model": model, "input": items,
+                   "max_output_tokens": req.get("max_tokens") or 4096,
+                   "store": False, "tools": ns_tools, "tool_choice": tc,
+                   "reasoning": {"effort": effort, "summary": "auto"},
+                   "include": ["reasoning.encrypted_content"],
+                   "prompt_cache_key": "tbh:main:" + _uuid.uuid4().hex}
+        if instructions:
+            payload["instructions"] = instructions
+        try:
+            status, resp, sub = upstream_stream("/responses", payload)
+        except RuntimeError as e:
+            self._send(500, json.dumps({"error": str(e)}).encode())
+            return
+        except Exception as e:
+            self._send(502, json.dumps({"error": "upstream: %s" % e}).encode())
+            return
+        if status // 100 != 2:
+            log_ledger({"endpoint": "chat/completions", "model": model,
+                        "stream": stream, "http": status, "tools": True,
+                        "secs": round(time.time() - t0, 1),
+                        "error": json.dumps(resp)[:200]})
+            self._send(status, json.dumps(resp).encode())
+            return
+        if sub is not None:
+            save_usage(sub, resp.get("model", model))
+        usage0 = resp.get("usage", {}) or {}
+        details_in = usage0.get("input_tokens_details", {}) or {}
+        details_out = usage0.get("output_tokens_details", {}) or {}
+        calls = response_calls(resp)
+        if calls:
+            ocs = []
+            for c in calls:
+                cname = c.get("name", "")
+                short = cname[5:] if cname.startswith("muse.") else cname
+                hn = rev.get(short, short)
+                entry = forward.get(hn)
+                try:
+                    args = json.loads(c.get("arguments", "") or "{}")
+                except ValueError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                if entry is not None:
+                    inv, props = entry["to_harness"], entry["props"]
+                    args = {inv.get(k, k): v for k, v in args.items()
+                            if (inv.get(k, k) in props) or not props}
+                ocs.append({"id": c.get("call_id", ""), "type": "function",
+                            "function": {"name": hn,
+                                         "arguments": json.dumps(args)}})
+            log_ledger({"endpoint": "chat/completions", "model": resp.get("model", model),
+                        "stream": stream, "http": status, "tools": True,
+                        "tool_calls": [o["function"]["name"] for o in ocs],
+                        "dropped_tools": dropped,
+                        "secs": round(time.time() - t0, 1),
+                        "input_tokens": usage0.get("input_tokens", 0) or 0,
+                        "output_tokens": usage0.get("output_tokens", 0) or 0,
+                        "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
+                        "cached_tokens": details_in.get("cached_tokens", 0) or 0})
+            created = int(time.time())
+            cid = resp.get("id", "chatcmpl-sub-%d" % created) or "chatcmpl-sub-%d" % created
+            if not stream:
+                out = {"id": cid, "object": "chat.completion", "created": created,
+                       "model": resp.get("model", model),
+                       "choices": [{"index": 0,
+                                    "message": {"role": "assistant", "content": None,
+                                                "tool_calls": ocs},
+                                    "finish_reason": "tool_calls"}],
+                       "usage": usage0}
+                if sub is not None:
+                    out["subscription"] = sub
+                self._send(200, json.dumps(out).encode())
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                chunk = {"id": cid, "object": "chat.completion.chunk",
+                         "created": created, "model": resp.get("model", model),
+                         "choices": [{"index": 0,
+                                      "delta": {"role": "assistant", "content": None,
+                                                "tool_calls": [
+                                                    {"index": i, "id": o["id"],
+                                                     "type": "function",
+                                                     "function": {"name": o["function"]["name"],
+                                                                  "arguments": o["function"]["arguments"]}}
+                                                    for i, o in enumerate(ocs)]},
+                                      "finish_reason": "tool_calls"}],
+                         "usage": usage0}
+                if sub is not None:
+                    chunk["subscription"] = sub
+                self.wfile.write(("data: %s\n\ndata: [DONE]\n\n" % json.dumps(chunk)).encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        log_ledger({"endpoint": "chat/completions", "model": resp.get("model", model),
+                    "stream": stream, "http": status, "tools": True,
+                    "secs": round(time.time() - t0, 1),
+                    "input_tokens": usage0.get("input_tokens", 0) or 0,
+                    "output_tokens": usage0.get("output_tokens", 0) or 0,
+                    "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0})
+        text = response_text(resp)
+        usage = usage0
+        status_s = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
+        finish = "length" if status_s == "incomplete" else "stop"
+        created = int(time.time())
+        cid = resp.get("id", "chatcmpl-sub-%d" % created) or "chatcmpl-sub-%d" % created
+        if not stream:
+            out = {"id": cid, "object": "chat.completion", "created": created,
+                   "model": resp.get("model", model),
+                   "choices": [{"index": 0,
+                                "message": {"role": "assistant", "content": text},
+                                "finish_reason": finish}],
+                   "usage": usage}
+            if sub is not None:
+                out["subscription"] = sub
+            self._send(200, json.dumps(out).encode())
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")

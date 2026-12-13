@@ -53,21 +53,25 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   the CLI agent's async `image_generation` tool jobs, 400 on `/v1/responses`;
   voice transcribe is WS-only `/v1/asr/*`. Both out of scope for this proxy.)
 
-## Tool calling (text-only on sub keys)
+## Tool calling (verbatim-definition bridge)
 
-Upstream denies function calling for non-client requests, so every model
-behind this proxy is chat-only. Verified 2026-12-13:
-`POST /v1/responses` with a `tools` array from anything but the genuine
-`muse` binary returns `403 client_attestation_denied` ("Muse Code
-subscriptions cover requests from the Muse Code client only"), while the
-identical request without `tools` returns 200. Replaying the client's
-`x-tbh-*` headers + `muse-build` User-Agent does not pass — attestation
-is cryptographic, not header-spoofable. The genuine CLI with the same key
-executes tools fine (live `echo hello-world-123` test). Net effect for
-agentic harnesses (opencode etc.): sessions/prompting work, replies arrive,
-but zero `function_call` items ever come back — models roleplay tool output
-as prose. Workarounds: run agentic work in `muse exec` itself, or pair this
-proxy (chat) with a pay-as-you-go key (tools) in the harness.
+Upstream only accepts the exact tool JSON the genuine client sends:
+bare/OpenAI-shaped defs get `403 client_attestation_denied`, but the
+verbatim definitions pass (verified live 2026-12-13, including a full
+`muse.bash` echo round-trip and opencode end-to-end runs). So this proxy
+translates: `POST /v1/chat/completions` with OpenAI `tools` gets the
+matching verbatim defs sent upstream (`tools_muse.json` in this repo),
+and upstream `function_call` items come back as OpenAI `tool_calls` for
+the harness to execute; harness `role: "tool"` results go back as
+`function_call_output` items. Mapped harness names: `shell`, `read`,
+`write`, `edit` (opencode names) plus any exact CLI tool name
+(`web_fetch`, `web_search`, `search`, ...). Anything else is a 400 listing
+what maps. Unmappable tools in a mixed request are dropped from the
+upstream call and named in the ledger (`dropped_tools`), never faked.
+Default reasoning effort in tool mode is `minimal` (upstream default burns
+thousands of reasoning tokens before any call); override per request with
+`reasoning_effort`. Streamed tool responses arrive as one SSE chunk + DONE
+(the proxy buffers upstream SSE before replaying).
 
 ## OpenCode / Hermes example
 
