@@ -26,8 +26,11 @@ MUSE_SUB_API_KEY.
 
 Endpoints:
   GET  /v1/models          live model ids (upstream, fallback: static list)
-  GET  /v1/usage           latest subscription quota snapshot captured from
-                           the upstream ``response.subscription_usage`` SSE event
+  GET  /v1/usage           latest subscription quota snapshot (from chat
+                            SSE events and/or live refreshes below)
+  GET  /v1/usage/live     on-demand LIVE meter refresh (same
+                            POST /muse-code/key call as `muse usage`;
+                            rate-limited, cached in between)
   GET  /healthz
   GET  /v1/usage/summary   token ledger totals + meter snapshot
   POST /v1/chat/completions   (stream: true/false)
@@ -37,7 +40,7 @@ Endpoints:
   ledger.jsonl     every request (chat + images, success and failure):
                    ts, endpoint, model, input/output/reasoning/cached
                    tokens, finish, latency, meter, image counts/bytes
-  snapshots.jsonl  meter snapshot (window/weekly %) every 5 min
+  snapshots.jsonl  LIVE meter snapshot (window/weekly %) — via /muse-code/key poll, every 5 min
                    (SUB_PROXY_SNAPSHOT_SECS) + one boot marker — history
                    exists even with zero traffic, since the meter only
                    moves when tokens are spent
@@ -167,6 +170,66 @@ def load_usage():
         return None
 
 
+MUSE_AUTH_PATH = os.path.expanduser("~/.config/muse/auth.json")
+LIVE_USAGE_MIN_INTERVAL = int(os.environ.get("SUB_PROXY_USAGE_MIN_INTERVAL", "60") or 60)
+_live_usage_lock = threading.Lock()
+_live_usage_at = 0
+
+
+def _dca_token():
+    """Device OAuth token from `muse login` (used ONLY for usage polling)."""
+    try:
+        with open(os.environ.get("MUSE_SUB_AUTH_JSON", MUSE_AUTH_PATH)) as f:
+            d = json.load(f)
+        return ((d.get("providers") or {}).get("meta") or {}).get("access_token", "") or ""
+    except (OSError, ValueError):
+        return ""
+
+
+def refresh_live_usage(force=False):
+    """Poll POST /muse-code/key for a live meter snapshot.
+
+    Verified 2026-12-13: this is the same call `muse usage` makes. It takes
+    the dca: device token (NOT the LLM| API key), body {"onboard": false}
+    (never true — that path is untested), and returns subs_usage with the
+    same window/weekly shape as the SSE subscription_usage event. Reads are
+    side-effect free: repeated polls return the identical api_key, so this
+    never rotates credentials. Rate-limited to one upstream call per
+    LIVE_USAGE_MIN_INTERVAL seconds (SUB_PROXY_USAGE_MIN_INTERVAL, default
+    60); excess callers get the cached snapshot with cached=true.
+    Returns (snapshot_or_None, cached_bool).
+    """
+    global _live_usage_at
+    now = int(time.time())
+    with _live_usage_lock:
+        if not force and now - _live_usage_at < LIVE_USAGE_MIN_INTERVAL:
+            return load_usage(), True
+        _live_usage_at = now
+    key = _dca_token()
+    if not key:
+        return load_usage(), True
+    try:
+        req = urllib.request.Request(
+            "https://api.meta.ai/muse-code/key", data=b'{"onboard":false}',
+            headers={"Authorization": "Bearer " + key,
+                     "x-api-version": "1.0.0",
+                     "Content-Type": "application/json",
+                     "Accept": "application/json",
+                     "User-Agent": UA},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            j = json.loads(r.read().decode())
+        sub = j.get("subs_usage")
+        if not isinstance(sub, dict):
+            return load_usage(), True
+        prev = load_usage() or {}
+        save_usage(sub, prev.get("model", MODEL_DEFAULT))
+        return {"subscription": sub, "model": prev.get("model", MODEL_DEFAULT),
+                "updated_at": now, "live": True}, False
+    except Exception:
+        return load_usage(), True
+
+
 def log_ledger(entry):
     """Append one request record to the JSONL ledger (best-effort).
 
@@ -245,9 +308,10 @@ def snapshot_once():
                 n = sum(1 for _ in f)
         except OSError:
             n = 0
+        snap, _ = refresh_live_usage()
         with _ledger_lock:
             with open(SNAPSHOT_PATH, "a") as f:
-                f.write(json.dumps({"ts": int(time.time()), "meter": load_usage(),
+                f.write(json.dumps({"ts": int(time.time()), "meter": snap,
                                     "ledger_entries": n}) + "\n")
     except OSError:
         pass
@@ -648,6 +712,15 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/usage/live" or self.path.startswith("/v1/usage/live?"):
+            snap, cached = refresh_live_usage()
+            if snap is None:
+                self._send(503, b'{"error":"no usage data (no dca token and no captured snapshot)"}')
+            else:
+                out = dict(snap)
+                out["cached"] = cached
+                self._send(200, json.dumps(out).encode())
+            return
         if self.path == "/v1/usage/summary" or self.path.startswith("/v1/usage/summary?"):
             self._send(200, json.dumps(read_summary()).encode())
             return
