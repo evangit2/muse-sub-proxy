@@ -641,17 +641,18 @@ def messages_to_items(messages, forward):
         if not isinstance(m, dict):
             continue
         role = m.get("role", "user")
-        content = m.get("content", "")
-        if isinstance(content, list):
-            content = "\n".join(p.get("text", "") for p in content
-                                if isinstance(p, dict) and p.get("type") == "text")
-        if not isinstance(content, str):
-            content = "" if content is None else str(content)
+        raw_content = m.get("content", "")
+        parts = openai_content_to_items(raw_content)
+        content = "\n".join(p.get("text", "") for p in parts if p.get("type") == "input_text")
+        has_media = any(p.get("type") in ("input_image", "input_video") for p in parts)
         if role == "system":
             if content.strip():
                 instructions.append(content)
         elif role == "assistant" and m.get("tool_calls"):
-            if content.strip():
+            if has_media:
+                items.append({"type": "message", "role": "assistant",
+                              "content": parts})
+            elif content.strip():
                 items.append({"type": "message", "role": "assistant",
                               "content": content})
             for tc in m["tool_calls"]:
@@ -676,13 +677,21 @@ def messages_to_items(messages, forward):
             items.append({"type": "function_call_output",
                           "call_id": m.get("tool_call_id", ""),
                           "output": content})
+            if has_media:
+                items.append({"type": "message", "role": "user", "content":
+                              [{"type": "input_text",
+                                "text": "[tool result attachment]"}] +
+                              [p for p in parts
+                               if p.get("type") != "input_text"]})
         elif role == "assistant":
-            if content.strip():
+            if has_media:
+                items.append({"type": "message", "role": "assistant",
+                              "content": parts})
+            elif content.strip():
                 items.append({"type": "message", "role": "assistant",
                               "content": content})
         else:
-            parts = openai_content_to_items(content)
-            if any(p.get("type") in ("input_image", "input_video") for p in parts):
+            if has_media:
                 items.append({"type": "message", "role": "user",
                               "content": parts})
             elif content.strip():
