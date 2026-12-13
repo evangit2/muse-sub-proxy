@@ -33,6 +33,16 @@ Endpoints:
   POST /v1/chat/completions   (stream: true/false)
   POST /v1/images/generations (OpenAI shape, sub-backed muse-image)
 
+ Always-on token tracking (all under ~/.config/muse-sub-proxy/):
+  ledger.jsonl     every request (chat + images, success and failure):
+                   ts, endpoint, model, input/output/reasoning/cached
+                   tokens, finish, latency, meter, image counts/bytes
+  snapshots.jsonl  meter snapshot (window/weekly %) every 5 min
+                   (SUB_PROXY_SNAPSHOT_SECS) + one boot marker — history
+                   exists even with zero traffic, since the meter only
+                   moves when tokens are spent
+  usage.json       latest meter snapshot (existing behavior)
+
 Stretch knobs (all opt-in, all verified live):
   ``reasoning_effort`` request field (or SUB_PROXY_EFFORT env): e.g.
   "minimal" cut output ~9x on trivia vs upstream default; "none" is
@@ -79,6 +89,7 @@ MODELS = [m.strip() for m in os.environ.get(
 CONF_DIR = os.path.expanduser("~/.config/muse-sub-proxy")
 USAGE_PATH = os.path.join(CONF_DIR, "usage.json")
 LEDGER_PATH = os.path.join(CONF_DIR, "ledger.jsonl")
+SNAPSHOT_PATH = os.path.join(CONF_DIR, "snapshots.jsonl")
 _usage_lock = threading.Lock()
 _ledger_lock = threading.Lock()
 
@@ -218,6 +229,35 @@ def read_summary():
             totals["image_bytes"] += v
     return {"ledger_entries": len(lines), "first_ts": first_ts, "last_ts": last_ts,
             "totals": totals, "per_model": per_model, "meter": load_usage()}
+
+
+def snapshot_once():
+    """Append a timestamped meter snapshot (continuity record).
+
+    The meter only moves when tokens are spent (no upstream meter endpoint
+    exists), so this runs on a timer to keep a round-the-clock record of
+    current window/weekly percents alongside the ledger size.
+    """
+    try:
+        os.makedirs(CONF_DIR, exist_ok=True)
+        try:
+            with open(LEDGER_PATH) as f:
+                n = sum(1 for _ in f)
+        except OSError:
+            n = 0
+        with _ledger_lock:
+            with open(SNAPSHOT_PATH, "a") as f:
+                f.write(json.dumps({"ts": int(time.time()), "meter": load_usage(),
+                                    "ledger_entries": n}) + "\n")
+    except OSError:
+        pass
+
+
+def snapshot_loop():
+    interval = int(os.environ.get("SUB_PROXY_SNAPSHOT_SECS", "300") or 300)
+    while True:
+        time.sleep(interval)
+        snapshot_once()
 
 
 def _authed_request(url, data=None, stream=False):
@@ -641,4 +681,6 @@ class Threaded(socketserver.ThreadingMixIn, http.server.HTTPServer):
 if __name__ == "__main__":
     print("muse-sub-proxy (standalone) on %s:%s model=%s" % (HOST, PORT, MODEL_DEFAULT),
           flush=True)
+    snapshot_once()  # boot marker: tracking starts here
+    threading.Thread(target=snapshot_loop, daemon=True).start()
     Threaded((HOST, PORT), H).serve_forever()
