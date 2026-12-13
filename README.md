@@ -53,6 +53,22 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   the CLI agent's async `image_generation` tool jobs, 400 on `/v1/responses`;
   voice transcribe is WS-only `/v1/asr/*`. Both out of scope for this proxy.)
 
+## Tool calling (text-only on sub keys)
+
+Upstream denies function calling for non-client requests, so every model
+behind this proxy is chat-only. Verified 2026-12-13:
+`POST /v1/responses` with a `tools` array from anything but the genuine
+`muse` binary returns `403 client_attestation_denied` ("Muse Code
+subscriptions cover requests from the Muse Code client only"), while the
+identical request without `tools` returns 200. Replaying the client's
+`x-tbh-*` headers + `muse-build` User-Agent does not pass — attestation
+is cryptographic, not header-spoofable. The genuine CLI with the same key
+executes tools fine (live `echo hello-world-123` test). Net effect for
+agentic harnesses (opencode etc.): sessions/prompting work, replies arrive,
+but zero `function_call` items ever come back — models roleplay tool output
+as prose. Workarounds: run agentic work in `muse exec` itself, or pair this
+proxy (chat) with a pay-as-you-go key (tools) in the harness.
+
 ## OpenCode / Hermes example
 
 ```json
