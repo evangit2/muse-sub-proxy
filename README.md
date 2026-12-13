@@ -37,6 +37,18 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
 - `POST /v1/chat/completions` — OpenAI chat format, `stream: true/false`.
   Both modes return the token `usage` object; both also carry an extra
   `subscription` block (quota snapshot for that exact call).
+- `GET /v1/usage/summary` — accurate token ledger: per-model/call totals
+  (input/output/reasoning/cached, image counts + bytes) plus the current
+  meter snapshot. Backed by append-only
+  `~/.config/muse-sub-proxy/ledger.jsonl` (every request logged, including
+  failures with their HTTP status — verified live 2026-12-13). `GET /v1/usage`
+  is unchanged (latest meter snapshot only).
+- `POST /v1/images/generations` — OpenAI shape (`model`, `prompt`, `size`),
+  sub-backed `muse-image-1.0`, upstream response passed through verbatim
+  (b64 WebP). Verified live 2026-12-13 on the $5 sub: 256x256 in 5.8s.
+  (AssetGen 3D nano/pro have no REST surface — input-image→output-3D only via
+  the CLI agent's async `image_generation` tool jobs, 400 on `/v1/responses`;
+  voice transcribe is WS-only `/v1/asr/*`. Both out of scope for this proxy.)
 
 ## OpenCode / Hermes example
 
