@@ -29,7 +29,9 @@ Endpoints:
   GET  /v1/usage           latest subscription quota snapshot captured from
                            the upstream ``response.subscription_usage`` SSE event
   GET  /healthz
+  GET  /v1/usage/summary   token ledger totals + meter snapshot
   POST /v1/chat/completions   (stream: true/false)
+  POST /v1/images/generations (OpenAI shape, sub-backed muse-image)
 
 Stretch knobs (all opt-in, all verified live):
   ``reasoning_effort`` request field (or SUB_PROXY_EFFORT env): e.g.
@@ -76,7 +78,9 @@ MODELS = [m.strip() for m in os.environ.get(
 
 CONF_DIR = os.path.expanduser("~/.config/muse-sub-proxy")
 USAGE_PATH = os.path.join(CONF_DIR, "usage.json")
+LEDGER_PATH = os.path.join(CONF_DIR, "ledger.jsonl")
 _usage_lock = threading.Lock()
+_ledger_lock = threading.Lock()
 
 # opt-in server-side conversation chains: sub_session name -> last response id.
 # Stateless clients are unaffected; only requests carrying "sub_session" use it.
@@ -150,6 +154,70 @@ def load_usage():
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def log_ledger(entry):
+    """Append one request record to the JSONL ledger (best-effort).
+
+    Records tokens (input/output/reasoning/cached), finish reason, latency,
+    meter percents and image counts. Failures are logged too (http + error,
+    zero tokens) so the ledger stays an accurate record of sub usage.
+    """
+    try:
+        os.makedirs(CONF_DIR, exist_ok=True)
+        entry = dict(entry)
+        entry.setdefault("ts", int(time.time()))
+        with _ledger_lock:
+            with open(LEDGER_PATH, "a") as f:
+                f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def read_summary():
+    """Aggregate the ledger into per-model/call totals + meter snapshot."""
+    per_model = {}
+    totals = {"calls": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0,
+              "reasoning_tokens": 0, "cached_tokens": 0,
+              "images": 0, "image_bytes": 0}
+    first_ts = last_ts = None
+    try:
+        with open(LEDGER_PATH) as f:
+            lines = f.readlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        key = "%s/%s" % (e.get("endpoint", "?"), e.get("model", "?"))
+        m = per_model.setdefault(key, {"calls": 0, "errors": 0, "input_tokens": 0,
+                                       "output_tokens": 0, "reasoning_tokens": 0,
+                                       "cached_tokens": 0, "images": 0})
+        m["calls"] += 1
+        totals["calls"] += 1
+        ts = e.get("ts")
+        if isinstance(ts, int):
+            first_ts = ts if first_ts is None else min(first_ts, ts)
+            last_ts = ts if last_ts is None else max(last_ts, ts)
+        if isinstance(e.get("http"), int) and e["http"] // 100 != 2:
+            m["errors"] += 1
+            totals["errors"] += 1
+            continue
+        for k in ("input_tokens", "output_tokens", "reasoning_tokens",
+                  "cached_tokens", "images"):
+            v = e.get(k, 0)
+            if isinstance(v, int):
+                m[k] += v
+                totals[k] += v
+        v = e.get("image_bytes", 0)
+        if isinstance(v, int):
+            totals["image_bytes"] += v
+    return {"ledger_entries": len(lines), "first_ts": first_ts, "last_ts": last_ts,
+            "totals": totals, "per_model": per_model, "meter": load_usage()}
 
 
 def _authed_request(url, data=None, stream=False):
@@ -326,6 +394,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/usage/summary" or self.path.startswith("/v1/usage/summary?"):
+            self._send(200, json.dumps(read_summary()).encode())
+            return
         if "usage" in self.path:
             u = load_usage()
             if u is None:
@@ -352,8 +423,11 @@ class H(http.server.BaseHTTPRequestHandler):
         self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
+        if "images/generations" in self.path:
+            self._images()
+            return
         if "chat/completions" not in self.path:
-            self._send(404, b'{"error":"only /v1/chat/completions supported"}')
+            self._send(404, b'{"error":"/v1/chat/completions and /v1/images/generations supported"}')
             return
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
@@ -370,6 +444,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(400, b'{"error":"empty prompt"}')
             return
         stream = bool(req.get("stream"))
+        t0 = time.time()
         payload = {"model": model, "input": prompt,
                    "max_output_tokens": req.get("max_tokens") or 4096}
         effort = (req.get("reasoning_effort") or EFFORT_DEFAULT or "").strip()
@@ -396,6 +471,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(502, json.dumps({"error": "upstream: %s" % e}).encode())
             return
         if status // 100 != 2:
+            log_ledger({"endpoint": "chat/completions", "model": model,
+                        "stream": stream, "http": status,
+                        "secs": round(time.time() - t0, 1),
+                        "error": json.dumps(resp)[:200]})
             self._send(status, json.dumps(resp).encode())
             return
         if sess and isinstance(resp, dict) and resp.get("id"):
@@ -403,8 +482,19 @@ class H(http.server.BaseHTTPRequestHandler):
                 _sessions[sess] = resp["id"]
         if sub is not None:
             save_usage(sub, resp.get("model", model))
+        usage0 = resp.get("usage", {}) or {}
+        details_in = usage0.get("input_tokens_details", {}) or {}
+        details_out = usage0.get("output_tokens_details", {}) or {}
+        log_ledger({"endpoint": "chat/completions", "model": resp.get("model", model),
+                    "stream": stream, "http": status,
+                    "finish": (resp.get("status") or "completed") if isinstance(resp, dict) else "?",
+                    "secs": round(time.time() - t0, 1),
+                    "input_tokens": usage0.get("input_tokens", 0) or 0,
+                    "output_tokens": usage0.get("output_tokens", 0) or 0,
+                    "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0})
         text = response_text(resp)
-        usage = resp.get("usage", {}) or {}
+        usage = usage0
         status = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
         finish = "length" if status == "incomplete" else "stop"
         created = int(time.time())
@@ -451,6 +541,93 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(("data: %s\n\ndata: [DONE]\n\n" % json.dumps(tail)).encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _images(self):
+        """OpenAI-style image generation, sub-backed.
+
+        Forwards the client JSON verbatim to upstream
+        POST /v1/images/generations (Bearer LLM| key, 401 retry once) and
+        returns the upstream status + body unchanged. Upstream carries no
+        token usage for images, so the ledger records image count + bytes.
+        """
+        t0 = time.time()
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            length = 0
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}")
+        except Exception:
+            self._send(400, b'{"error":"invalid json"}')
+            return
+        if not isinstance(body, dict):
+            self._send(400, b'{"error":"invalid json"}')
+            return
+        model = body.get("model") or "muse-image-1.0"
+        data = json.dumps(body).encode()
+        try:
+            req = _authed_request(UPSTREAM + "/images/generations", data=data)
+            with urllib.request.urlopen(req, timeout=600) as r:
+                out = r.read()
+                st = r.status
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                drop_key_cache()
+                try:
+                    req = _authed_request(UPSTREAM + "/images/generations", data=data)
+                    with urllib.request.urlopen(req, timeout=600) as r:
+                        out = r.read()
+                        st = r.status
+                except urllib.error.HTTPError as e2:
+                    ec, eb = _read_error(e2)
+                    log_ledger({"endpoint": "images/generations", "model": model,
+                                "http": ec, "secs": round(time.time() - t0, 1),
+                                "error": json.dumps(eb)[:200]})
+                    self._send(ec, json.dumps(eb).encode())
+                    return
+                except RuntimeError as e3:
+                    log_ledger({"endpoint": "images/generations", "model": model,
+                                "http": 500, "secs": round(time.time() - t0, 1),
+                                "error": str(e3)[:200]})
+                    self._send(500, json.dumps({"error": str(e3)}).encode())
+                    return
+            else:
+                ec, eb = _read_error(e)
+                log_ledger({"endpoint": "images/generations", "model": model,
+                            "http": ec, "secs": round(time.time() - t0, 1),
+                            "error": json.dumps(eb)[:200]})
+                self._send(ec, json.dumps(eb).encode())
+                return
+        except RuntimeError as e:
+            log_ledger({"endpoint": "images/generations", "model": model,
+                        "http": 500, "secs": round(time.time() - t0, 1),
+                        "error": str(e)[:200]})
+            self._send(500, json.dumps({"error": str(e)}).encode())
+            return
+        except Exception as e:
+            log_ledger({"endpoint": "images/generations", "model": model,
+                        "http": 502, "secs": round(time.time() - t0, 1),
+                        "error": ("upstream: %s" % e)[:200]})
+            self._send(502, json.dumps({"error": "upstream: %s" % e}).encode())
+            return
+        n, nbytes = 0, 0
+        try:
+            items = (json.loads(out).get("data", []) or [])
+            n = len(items)
+            for it in items:
+                b64 = it.get("b64_json", "") if isinstance(it, dict) else ""
+                nbytes += len(b64)
+        except (ValueError, AttributeError):
+            pass
+        log_ledger({"endpoint": "images/generations", "model": model,
+                    "http": st, "secs": round(time.time() - t0, 1),
+                    "images": n, "image_bytes": nbytes})
+        self.send_response(st)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(out)
 
     def log_message(self, *a, **k):
         pass
