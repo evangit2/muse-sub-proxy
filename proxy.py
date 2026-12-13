@@ -442,23 +442,42 @@ VERBATIM_TOOLS = _load_verbatim_tools()
 # Upstream only accepts the EXACT tool JSON the genuine client sends
 # (bare/OpenAI-shaped defs get 403 client_attestation_denied).
 HARNESS_MAP = {
+    # opencode (verified live end-to-end)
     "shell": ("bash", {}),
     "read": ("read_file", {}),
     "write": ("write_file", {}),
     "edit": ("edit_file", {"oldString": "find", "newString": "replace"}),
+    "webfetch": ("web_fetch", {}),
+    "websearch": ("web_search", {}),
+    # Claude Code (tool names + arg keys verified against official agent SDK docs)
+    "Bash": ("bash", {}),
+    "Read": ("read_file", {"file_path": "path"}),
+    "Write": ("write_file", {"file_path": "path"}),
+    "Edit": ("edit_file", {"file_path": "path", "old_string": "find", "new_string": "replace"}),
+    "WebFetch": ("web_fetch", {}),
+    "WebSearch": ("web_search", {}),
+    # Cline (tool names verified against official docs; arg keys best-effort)
+    "run_commands": ("bash", {}),
+    "read_files": ("read_file", {}),
+    "fetch_web_content": ("web_fetch", {}),
+    "search_codebase": ("search", {}),
 }
 
 
 def _harness_tool_def(t):
-    """Normalize an OpenAI-format tool def to (name, declared-props set)."""
+    """Normalize an OpenAI-format tool def to (name, declared-props, required-props)."""
     if not isinstance(t, dict):
-        return "", set()
+        return "", set(), set()
     f = t.get("function") if isinstance(t.get("function"), dict) else t
     if not isinstance(f, dict) or f.get("type", "function") != "function":
-        return "", set()
+        return "", set(), set()
     name = f.get("name", "") or ""
-    props = ((f.get("parameters") or {}).get("properties")) or {}
-    return name, set(props.keys()) if isinstance(props, dict) else set()
+    params = f.get("parameters") or {}
+    props = params.get("properties") or {}
+    req = params.get("required") or []
+    return (name,
+            set(props.keys()) if isinstance(props, dict) else set(),
+            set(req) if isinstance(req, list) else set())
 
 
 def map_tools(harness_tools):
@@ -470,17 +489,23 @@ def map_tools(harness_tools):
     """
     fns, forward, errors = [], {}, []
     for t in harness_tools or []:
-        name, props = _harness_tool_def(t)
+        name, props, req = _harness_tool_def(t)
         base = name[5:] if name.startswith("muse.") else name
         entry = HARNESS_MAP.get(base)
-        cli_name, argmap = entry if entry else (base, {})
+        if entry:
+            cli_name, argmap = entry
+        elif base in VERBATIM_TOOLS:
+            cli_name, argmap = base, {}
+        else:
+            errors.append(name or "?")
+            continue
         v = VERBATIM_TOOLS.get(cli_name)
         if v is None:
             errors.append(name or "?")
             continue
         if v not in fns:
             fns.append(v)
-        forward[name] = {"cli": cli_name, "props": props,
+        forward[name] = {"cli": cli_name, "props": props, "req": req,
                          "to_cli": dict(argmap),
                          "to_harness": {c: h for h, c in argmap.items()}}
     ns = [{"type": "namespace", "name": "muse",
@@ -795,6 +820,27 @@ class H(http.server.BaseHTTPRequestHandler):
                 ocs.append({"id": c.get("call_id", ""), "type": "function",
                             "function": {"name": hn,
                                          "arguments": json.dumps(args)}})
+            # Fail loudly (not silently) if required harness args are missing
+            # after translation — e.g. a rename the harness doesn't declare.
+            bad = []
+            for o in ocs:
+                entry = forward.get(o["function"]["name"])
+                if entry is None:
+                    continue
+                try:
+                    a = json.loads(o["function"]["arguments"])
+                except ValueError:
+                    a = {}
+                missing = sorted(entry["req"] - set(a.keys() if isinstance(a, dict) else []))
+                if missing:
+                    bad.append("%s missing %s" % (o["function"]["name"], ",".join(missing)))
+            if bad:
+                log_ledger({"endpoint": "chat/completions", "model": model,
+                            "stream": stream, "http": 400, "tools": True,
+                            "error": "untranslatable args: %s" % "; ".join(bad)})
+                self._send(400, json.dumps({
+                    "error": "cannot translate tool args for this harness: %s" % "; ".join(bad)}).encode())
+                return
             log_ledger({"endpoint": "chat/completions", "model": resp.get("model", model),
                         "stream": stream, "http": status, "tools": True,
                         "tool_calls": [o["function"]["name"] for o in ocs],

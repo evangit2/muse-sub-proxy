@@ -63,11 +63,23 @@ translates: `POST /v1/chat/completions` with OpenAI `tools` gets the
 matching verbatim defs sent upstream (`tools_muse.json` in this repo),
 and upstream `function_call` items come back as OpenAI `tool_calls` for
 the harness to execute; harness `role: "tool"` results go back as
-`function_call_output` items. Mapped harness names: `shell`, `read`,
-`write`, `edit` (opencode names) plus any exact CLI tool name
-(`web_fetch`, `web_search`, `search`, ...). Anything else is a 400 listing
-what maps. Unmappable tools in a mixed request are dropped from the
-upstream call and named in the ledger (`dropped_tools`), never faked.
+`function_call_output` items. Unmappable tools in a mixed request are
+dropped from the upstream call and named in the ledger (`dropped_tools`),
+never faked — the model works with what it sees (shell covers most gaps).
+
+Mapped harness names (verified live 2026-12-13 unless noted):
+
+| Harness | Names → CLI tools |
+|---|---|
+| opencode | `shell→bash`, `read→read_file`, `write→write_file`, `edit→edit_file` (`oldString→find`, `newString→replace`), `webfetch→web_fetch`, `websearch→web_search` — full write→edit→read round-trip verified end-to-end |
+| Claude Code | `Bash`, `Read`, `Write`, `Edit`, `WebFetch`, `WebSearch` (arg keys `file_path→path`, `old_string→find`, `new_string→replace` per official agent SDK docs; shape-tested, not live-run) |
+| Cline | `run_commands→bash`, `read_files→read_file`, `fetch_web_content→web_fetch`, `search_codebase→search` (names per official docs; best-effort, harness-required args validated per call) |
+| any | exact CLI names (`read_file`, `web_search`, …) pass through with arg filtering |
+
+Anything else (opencode `glob`/`grep`/`question`/`skill`/`subagent`/`execute`, Claude `TodoWrite`/`Task`, Cline `apply_patch`/`editor`/`ask_question`, …) is unmapped.
+If a mapped call's required harness args can't be reconstructed after
+translation, the proxy 400s naming the tool and the missing keys instead
+of sending a broken call.
 Default reasoning effort in tool mode is `minimal` (upstream default burns
 thousands of reasoning tokens before any call); override per request with
 `reasoning_effort`. Streamed tool responses arrive as one SSE chunk + DONE
