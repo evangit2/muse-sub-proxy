@@ -37,6 +37,14 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
 - `POST /v1/chat/completions` — OpenAI chat format, `stream: true/false`.
   Both modes return the token `usage` object; both also carry an extra
   `subscription` block (quota snapshot for that exact call).
+  Multimodal input (verified live 2026-12-13): text blocks pass through;
+  `image_url`/`input_image` and `input_video`/`video_url` (data-URLs only —
+  upstream fetches nothing) are forwarded as `input_image`/`input_video`
+  blocks. Ember reads images (test card `BLUE-42` extracted from pixels)
+  and 1s video (`red` identified) via ember-1.0. Audio is deliberately NOT
+  forwarded: upstream returns 200 but delivers bytes unreliably (1/6 runs
+  heard a test tone, rest reported no audio). Unknown block types are
+  dropped; text-only behavior is unchanged when no media blocks present.
 - `GET /v1/usage/summary` — accurate token ledger: per-model/call totals
   (input/output/reasoning/cached, image counts + bytes) plus the current
   meter snapshot. Backed by append-only

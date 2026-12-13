@@ -378,6 +378,63 @@ def upstream_get(path):
         return _read_error(e)
 
 
+def openai_content_to_items(content):
+    """Translate OpenAI message content to /v1/responses content blocks.
+
+    text -> input_text (verbatim); image_url -> input_image, input_video ->
+    input_video (data-URLs passed through; upstream fetches nothing, so use
+    data: URLs). Audio deliberately NOT passed through: upstream returns 200
+    but delivers bytes unreliably (verified 2026-12-13). Anything else is
+    dropped.
+    """
+    if isinstance(content, str):
+        return [{"type": "input_text", "text": content}] if content.strip() else []
+    parts = []
+    for p in content or []:
+        if not isinstance(p, dict):
+            continue
+        t = p.get("type", "text")
+        if t in ("text", "input_text"):
+            if str(p.get("text", "")).strip():
+                parts.append({"type": "input_text", "text": p["text"]})
+        elif t in ("image_url", "input_image"):
+            u = p.get("image_url", "")
+            if isinstance(u, dict):
+                u = u.get("url", "")
+            if isinstance(u, str) and u.strip():
+                parts.append({"type": "input_image", "image_url": u})
+        elif t == "input_video":
+            u = p.get("video_url", "")
+            if isinstance(u, str) and u.strip():
+                parts.append({"type": "input_video", "video_url": u})
+        # NOTE: no input_audio branch on purpose — upstream accepts the block
+        # (HTTP 200) but delivers the bytes to the model unreliably (1/6 runs
+        # heard a test tone, the rest reported no audio). Dropped = loud 400
+        # territory is avoided; audio stays unsupported until upstream fixes it.
+    return parts
+
+
+def messages_to_multimodal_items(messages):
+    """Message list -> /v1/responses items preserving image blocks.
+
+    Returns [] when no message carries an image part (caller then uses the
+    legacy flattened-string path, unchanged).
+    """
+    items, has_img = [], False
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role", "user")
+        if role == "system":
+            role = "developer"
+        parts = openai_content_to_items(m.get("content", ""))
+        if any(p.get("type") in ("input_image", "input_video") for p in parts):
+            has_img = True
+        if parts:
+            items.append({"type": "message", "role": role, "content": parts})
+    return items if has_img else []
+
+
 def messages_to_input(messages):
     """Flatten OpenAI chat messages to a /responses input string."""
     parts = []
@@ -560,7 +617,11 @@ def messages_to_items(messages, forward):
                 items.append({"type": "message", "role": "assistant",
                               "content": content})
         else:
-            if content.strip():
+            parts = openai_content_to_items(content)
+            if any(p.get("type") in ("input_image", "input_video") for p in parts):
+                items.append({"type": "message", "role": "user",
+                              "content": parts})
+            elif content.strip():
                 items.append({"type": "message", "role": "user",
                               "content": content})
     return "\n\n".join(instructions), items
@@ -633,7 +694,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         model = req.get("model") or MODEL_DEFAULT
         prompt = messages_to_input(req.get("messages", []))
-        if not prompt:
+        mm_items = messages_to_multimodal_items(req.get("messages", []))
+        if not prompt and not mm_items:
             self._send(400, b'{"error":"empty prompt"}')
             return
         stream = bool(req.get("stream"))
@@ -643,7 +705,7 @@ class H(http.server.BaseHTTPRequestHandler):
                          for m in (req.get("messages", []) or [])):
             self._chat_tools(req, model, stream, t0, htools)
             return
-        payload = {"model": model, "input": prompt,
+        payload = {"model": model, "input": mm_items or prompt,
                    "max_output_tokens": req.get("max_tokens") or 4096}
         effort = (req.get("reasoning_effort") or EFFORT_DEFAULT or "").strip()
         if effort:
