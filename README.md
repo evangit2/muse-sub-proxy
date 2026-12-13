@@ -42,7 +42,10 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   meter snapshot. Backed by append-only
   `~/.config/muse-sub-proxy/ledger.jsonl` (every request logged, including
   failures with their HTTP status — verified live 2026-12-13). `GET /v1/usage`
-  is unchanged (latest meter snapshot only).
+  is unchanged (latest meter snapshot only). Round-the-clock continuity:
+  `snapshots.jsonl` records window/weekly % every 5 min
+  (`SUB_PROXY_SNAPSHOT_SECS`) plus a boot marker, so meter history exists
+  even with zero traffic.
 - `POST /v1/images/generations` — OpenAI shape (`model`, `prompt`, `size`),
   sub-backed `muse-image-1.0`, upstream response passed through verbatim
   (b64 WebP). Verified live 2026-12-13 on the $5 sub: 256x256 in 5.8s.
