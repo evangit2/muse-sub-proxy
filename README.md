@@ -92,7 +92,7 @@ translation, the proxy 400s naming the tool and the missing keys instead
 of sending a broken call.
 Default reasoning effort in tool mode is `minimal` (upstream default burns
 thousands of reasoning tokens before any call); override per request with
-`reasoning_effort`. Streamed tool responses arrive as one SSE chunk + DONE
+`reasoning_effort`. `max_output_tokens` defaults to 128000 when the harness omits it (same as the genuine client; the previous 4K default plus heavy reasoning length-looped on big contexts - verified fixed: 232K input with explicit max effort now completes). Streamed tool responses arrive as one SSE chunk + DONE
 (the proxy buffers upstream SSE before replaying).
 Every upstream call carries a `prompt_cache_key` (`tbh:main:<uuid>`):
 as of 2026-12-13 upstream 500s (`backend_unavailable`) bare ember
