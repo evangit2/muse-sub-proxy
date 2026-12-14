@@ -72,6 +72,7 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 import http.server
 import socketserver
 import urllib.request
@@ -100,6 +101,12 @@ _ledger_lock = threading.Lock()
 # Stateless clients are unaffected; only requests carrying "sub_session" use it.
 _sessions = {}
 _sessions_lock = threading.Lock()
+
+# One stable cache namespace per proxy process. Upstream 500s ember
+# requests with no prompt_cache_key at all; among working options, a
+# single stable key best preserves cross-request prefix caching
+# (fresh-random keys were observed missing on identical repeats).
+PROXY_CACHE_KEY = "tbh:main:" + uuid.uuid4().hex
 
 # Client-controllable reasoning knob: request field "reasoning_effort" or env.
 # Upstream default (field absent) = quality-first. "minimal" cut output ~9x
@@ -794,11 +801,25 @@ class H(http.server.BaseHTTPRequestHandler):
             payload["reasoning"] = {"effort": effort}
         # Opt-in server-side session: follow-ups send only the newest user
         # message plus previous_response_id instead of the full history.
+        # The cache key stays stable per session name (genuine clients keep
+        # one key per session); stateless requests get a fresh random key.
+        # (Upstream 500s bare requests without one on some models.)
         sess = (req.get("sub_session") or "").strip() if isinstance(
             req.get("sub_session"), str) else ""
         if sess:
             with _sessions_lock:
-                prev = _sessions.get(sess)
+                entry = _sessions.get(sess)
+                if not isinstance(entry, dict):
+                    entry = {"resp": entry, "key": "tbh:main:" + uuid.uuid4().hex}
+                    _sessions[sess] = entry
+                cache_key = entry["key"]
+        else:
+            cache_key = PROXY_CACHE_KEY
+        payload["prompt_cache_key"] = cache_key
+        if sess:
+            with _sessions_lock:
+                prev = _sessions.get(sess, {}).get("resp") if isinstance(
+                    _sessions.get(sess), dict) else _sessions.get(sess)
             if prev:
                 delta = newest_user_text(req.get("messages", []))
                 if delta:
@@ -821,7 +842,11 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if sess and isinstance(resp, dict) and resp.get("id"):
             with _sessions_lock:
-                _sessions[sess] = resp["id"]
+                ent = _sessions.get(sess)
+                if not isinstance(ent, dict):
+                    ent = {"resp": None, "key": "tbh:main:" + uuid.uuid4().hex}
+                ent["resp"] = resp["id"]
+                _sessions[sess] = ent
         if sub is not None:
             save_usage(sub, resp.get("model", model))
         usage0 = resp.get("usage", {}) or {}
@@ -893,7 +918,6 @@ class H(http.server.BaseHTTPRequestHandler):
         function_call items are mapped back to OpenAI tool_calls for the
         harness to execute. Stateless: history is replayed every turn.
         """
-        import uuid as _uuid
         ns_tools, forward, errors = map_tools(htools)
         if not ns_tools[0]["tools"]:
             self._send(400, json.dumps({
@@ -920,7 +944,7 @@ class H(http.server.BaseHTTPRequestHandler):
                    "store": False, "tools": ns_tools, "tool_choice": tc,
                    "reasoning": {"effort": effort, "summary": "auto"},
                    "include": ["reasoning.encrypted_content"],
-                   "prompt_cache_key": "tbh:main:" + _uuid.uuid4().hex}
+                   "prompt_cache_key": PROXY_CACHE_KEY}
         if instructions:
             payload["instructions"] = instructions
         try:
