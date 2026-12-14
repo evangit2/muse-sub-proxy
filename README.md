@@ -46,14 +46,16 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   heard a test tone, rest reported no audio). Unknown block types are
   dropped; text-only behavior is unchanged when no media blocks present.
 - `GET /v1/usage/summary` — accurate token ledger: per-model/call totals
-  (input/output/reasoning/cached, image counts + bytes) plus the current
-  meter snapshot. Backed by append-only
-  `~/.config/muse-sub-proxy/ledger.jsonl` (every request logged, including
-  failures with their HTTP status — verified live 2026-12-13). `GET /v1/usage`
-  is unchanged (latest meter snapshot only). Round-the-clock continuity:
-  `snapshots.jsonl` records window/weekly % every 5 min
-  (`SUB_PROXY_SNAPSHOT_SECS`) plus a boot marker, so meter history exists
-  even with zero traffic.
+  (input/output/reasoning/cached, image counts + bytes, cost_usd) plus
+  the current meter snapshot. Every ledger entry carries its timestamp,
+  the last-known meter window/weekly, and cost_usd (ember-1.1 only, from user-verified $0.07/$0.002/$0.35 per
+  1M rates; other models omit it rather than guess). Backed by
+  append-only `~/.config/muse-sub-proxy/ledger.jsonl` (every request
+  logged, including failures with their HTTP status — verified live
+  2026-12-13). `GET /v1/usage` is unchanged (latest meter snapshot
+  only). Round-the-clock continuity: `snapshots.jsonl` records
+  window/weekly % every 5 min (`SUB_PROXY_SNAPSHOT_SECS`) plus a boot
+  marker, so meter history exists even with zero traffic.
 - `POST /v1/images/generations` — OpenAI shape (`model`, `prompt`, `size`),
   sub-backed `muse-image-1.0`, upstream response passed through verbatim
   (b64 WebP). Verified live 2026-12-13 on the $5 sub: 256x256 in 5.8s.

@@ -237,17 +237,45 @@ def refresh_live_usage(force=False):
         return load_usage(), True
 
 
+# Official Muse Ember 1.1 API prices in USD per 1M tokens, user-verified
+# 2026-12-14. Applied ONLY to ember-1.1 entries; other models get no
+# cost_usd (rates unknown - never guess).
+EMBER_11_RATES = {"uncached": 0.07, "cached": 0.002, "output": 0.35}
+
+
 def log_ledger(entry):
     """Append one request record to the JSONL ledger (best-effort).
 
     Records tokens (input/output/reasoning/cached), finish reason, latency,
     meter percents and image counts. Failures are logged too (http + error,
     zero tokens) so the ledger stays an accurate record of sub usage.
+    Every entry is stamped with the last-known meter window/weekly (no
+    extra upstream call) and, for ember-1.1 only, cost_usd from
+    EMBER_11_RATES — the building blocks for spend prediction later.
     """
     try:
         os.makedirs(CONF_DIR, exist_ok=True)
         entry = dict(entry)
         entry.setdefault("ts", int(time.time()))
+        try:
+            u = load_usage() or {}
+            sub = u.get("subscription", {}) or {}
+            entry["meter_window"] = (sub.get("window") or {}).get("used_percent")
+            entry["meter_weekly"] = (sub.get("weekly") or {}).get("used_percent")
+        except Exception:
+            pass
+        try:
+            if entry.get("model") == "muse-ember-1.1":
+                ci = int(entry.get("input_tokens") or 0)
+                cc = int(entry.get("cached_tokens") or 0)
+                co = int(entry.get("output_tokens") or 0)
+                if ci or co:
+                    r = EMBER_11_RATES
+                    entry["cost_usd"] = round(max(ci - cc, 0) / 1e6 * r["uncached"]
+                                             + cc / 1e6 * r["cached"]
+                                             + co / 1e6 * r["output"], 6)
+        except Exception:
+            pass
         with _ledger_lock:
             with open(LEDGER_PATH, "a") as f:
                 f.write(json.dumps(entry) + "\n")
@@ -260,7 +288,7 @@ def read_summary():
     per_model = {}
     totals = {"calls": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0,
               "reasoning_tokens": 0, "cached_tokens": 0,
-              "images": 0, "image_bytes": 0}
+              "images": 0, "image_bytes": 0, "cost_usd": 0.0}
     first_ts = last_ts = None
     try:
         with open(LEDGER_PATH) as f:
@@ -277,7 +305,7 @@ def read_summary():
         key = "%s/%s" % (e.get("endpoint", "?"), e.get("model", "?"))
         m = per_model.setdefault(key, {"calls": 0, "errors": 0, "input_tokens": 0,
                                        "output_tokens": 0, "reasoning_tokens": 0,
-                                       "cached_tokens": 0, "images": 0})
+                                       "cached_tokens": 0, "images": 0, "cost_usd": 0.0})
         m["calls"] += 1
         totals["calls"] += 1
         ts = e.get("ts")
@@ -297,6 +325,20 @@ def read_summary():
         v = e.get("image_bytes", 0)
         if isinstance(v, int):
             totals["image_bytes"] += v
+        if "cost_usd" in e:
+            v = e["cost_usd"]
+        elif e.get("model") == "muse-ember-1.1":
+            # backfill: entries logged before cost tracking existed
+            ci = e.get("input_tokens", 0) or 0
+            cc = e.get("cached_tokens", 0) or 0
+            co = e.get("output_tokens", 0) or 0
+            v = (max(ci - cc, 0) / 1e6 * 0.07 + cc / 1e6 * 0.002
+                 + co / 1e6 * 0.35) if (ci or co) else 0
+        else:
+            v = 0
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            m["cost_usd"] = m.get("cost_usd", 0.0) + float(v)
+            totals["cost_usd"] = totals.get("cost_usd", 0.0) + float(v)
     return {"ledger_entries": len(lines), "first_ts": first_ts, "last_ts": last_ts,
             "totals": totals, "per_model": per_model, "meter": load_usage()}
 
