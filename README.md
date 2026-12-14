@@ -92,6 +92,13 @@ Default reasoning effort in tool mode is `minimal` (upstream default burns
 thousands of reasoning tokens before any call); override per request with
 `reasoning_effort`. Streamed tool responses arrive as one SSE chunk + DONE
 (the proxy buffers upstream SSE before replaying).
+Every upstream call carries a `prompt_cache_key` (`tbh:main:<uuid>`):
+as of 2026-12-13 upstream 500s (`backend_unavailable`) bare ember
+requests without one, while identical bodies with any key return 200.
+The key is a namespace, not an auth proof — the proxy uses one stable
+key per process (plus per-`sub_session` keys), which preserves
+cross-request prefix caching (verified: identical repeat served
+4724/4821 tokens from cache).
 
 ## OpenCode / Hermes example
 
