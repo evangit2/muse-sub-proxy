@@ -88,7 +88,8 @@ MODELS = [m.strip() for m in os.environ.get(
     "SUB_PROXY_MODELS",
     "muse-spark-1.2,muse-spark-1.3,muse-spark-1.2-contributor,"
     "muse-spark-1.3-contributor,muse-wonder-1.0,"
-    "muse-wonder-1.0-contributor").split(",") if m.strip()]
+    "muse-wonder-1.0-contributor,muse-ember-1.1,"
+    "muse-ember-1.0").split(",") if m.strip()]
 
 CONF_DIR = os.path.expanduser("~/.config/muse-sub-proxy")
 USAGE_PATH = os.path.join(CONF_DIR, "usage.json")
@@ -113,6 +114,16 @@ PROXY_CACHE_KEY = "tbh:main:" + uuid.uuid4().hex
 # on trivia (248 -> 27 tokens) with correct answers; "none" is rejected
 # upstream, "minimal" is the floor.
 EFFORT_DEFAULT = os.environ.get("SUB_PROXY_EFFORT", "").strip()
+
+# Default output budget when the harness doesn't set max_tokens. Matches the
+# genuine client's 128000: a small cap (e.g. 4K) plus heavy reasoning turns
+# into guaranteed length-loops on big contexts (verified: 4094 reasoning
+# tokens, 0 text, "truncated after two continuations" downstream).
+# Billed on actual tokens, not the cap, and overridable per request.
+try:
+    MAX_TOKENS_DEFAULT = int(os.environ.get("SUB_PROXY_MAX_TOKENS", "128000") or 128000)
+except ValueError:
+    MAX_TOKENS_DEFAULT = 128000
 
 _key_cache = {"key": "", "at": 0}
 
@@ -758,6 +769,22 @@ def response_calls(resp):
     return calls
 
 
+def _req_knobs(req):
+    """What the harness itself asked for (diagnostics, logged per call).
+    Harness-silent fields stay null so the log distinguishes "harness
+    asked X" from "proxy defaulted X"."""
+    try:
+        mt = req.get("max_tokens", None) if isinstance(req, dict) else None
+        mt = mt if isinstance(mt, int) and mt > 0 else None
+    except Exception:
+        mt = None
+    try:
+        ef = (req.get("reasoning_effort", "") or "").strip() if isinstance(req, dict) else ""
+    except Exception:
+        ef = ""
+    return {"req_max_tokens": mt, "req_effort": ef or "(not set)"}
+
+
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -837,7 +864,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self._chat_tools(req, model, stream, t0, htools)
             return
         payload = {"model": model, "input": mm_items or prompt,
-                   "max_output_tokens": req.get("max_tokens") or 4096}
+                   "max_output_tokens": req.get("max_tokens") or MAX_TOKENS_DEFAULT}
         effort = (req.get("reasoning_effort") or EFFORT_DEFAULT or "").strip()
         if effort:
             payload["reasoning"] = {"effort": effort}
@@ -879,7 +906,7 @@ class H(http.server.BaseHTTPRequestHandler):
             log_ledger({"endpoint": "chat/completions", "model": model,
                         "stream": stream, "http": status,
                         "secs": round(time.time() - t0, 1),
-                        "error": json.dumps(resp)[:200]})
+                        "error": json.dumps(resp)[:200], **_req_knobs(req)})
             self._send(status, json.dumps(resp).encode())
             return
         if sess and isinstance(resp, dict) and resp.get("id"):
@@ -901,7 +928,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     "input_tokens": usage0.get("input_tokens", 0) or 0,
                     "output_tokens": usage0.get("output_tokens", 0) or 0,
                     "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
-                    "cached_tokens": details_in.get("cached_tokens", 0) or 0})
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_req_knobs(req)})
         text = response_text(resp)
         usage = usage0
         status = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
@@ -982,7 +1009,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         effort = (req.get("reasoning_effort") or "").strip() or "minimal"
         payload = {"model": model, "input": items,
-                   "max_output_tokens": req.get("max_tokens") or 4096,
+                   "max_output_tokens": req.get("max_tokens") or MAX_TOKENS_DEFAULT,
                    "store": False, "tools": ns_tools, "tool_choice": tc,
                    "reasoning": {"effort": effort, "summary": "auto"},
                    "include": ["reasoning.encrypted_content"],
@@ -1001,7 +1028,7 @@ class H(http.server.BaseHTTPRequestHandler):
             log_ledger({"endpoint": "chat/completions", "model": model,
                         "stream": stream, "http": status, "tools": True,
                         "secs": round(time.time() - t0, 1),
-                        "error": json.dumps(resp)[:200]})
+                        "error": json.dumps(resp)[:200], **_req_knobs(req)})
             self._send(status, json.dumps(resp).encode())
             return
         if sub is not None:
@@ -1046,7 +1073,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     bad.append("%s missing %s" % (o["function"]["name"], ",".join(missing)))
             if bad:
                 log_ledger({"endpoint": "chat/completions", "model": model,
-                            "stream": stream, "http": 400, "tools": True,
+                            "stream": stream, "http": 400, "tools": True, "finish": "error", **_req_knobs(req),
                             "error": "untranslatable args: %s" % "; ".join(bad)})
                 self._send(400, json.dumps({
                     "error": "cannot translate tool args for this harness: %s" % "; ".join(bad)}).encode())
@@ -1055,6 +1082,8 @@ class H(http.server.BaseHTTPRequestHandler):
                         "stream": stream, "http": status, "tools": True,
                         "tool_calls": [o["function"]["name"] for o in ocs],
                         "dropped_tools": dropped,
+                        "finish": (resp.get("status") or "completed") if isinstance(resp, dict) else "?",
+                        **_req_knobs(req),
                         "secs": round(time.time() - t0, 1),
                         "input_tokens": usage0.get("input_tokens", 0) or 0,
                         "output_tokens": usage0.get("output_tokens", 0) or 0,
@@ -1104,7 +1133,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     "input_tokens": usage0.get("input_tokens", 0) or 0,
                     "output_tokens": usage0.get("output_tokens", 0) or 0,
                     "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
-                    "cached_tokens": details_in.get("cached_tokens", 0) or 0})
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_req_knobs(req)})
         text = response_text(resp)
         usage = usage0
         status_s = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
