@@ -225,7 +225,7 @@ and `https://api.meta.ai` REST. Concretely:
 
 ## Value test
 
-Everyday \$5 quota figures removed 2026-12-16 (private measurements).
+Everyday $5 quota figures removed 2026-12-16 (private measurements).
 
 ## Stretch guide (verified measurements, 1.3-standard)
 
@@ -242,7 +242,8 @@ Everyday \$5 quota figures removed 2026-12-16 (private measurements).
 - Keep prefixes byte-identical across calls (system first, unchanged
   context): prefix cache hits bill ~$0.15/M cached and don't move the quota
   meter (71.8K cached call: no tick).
-- Model choice, post-2026-09-17 meter: contributor vs standard tradeoffs — see private notes.
+- Model choice: contributor vs standard tradeoffs (training clause, `max`
+  effort standard-only, RPM limits) — see private notes.
 
 ---
 MIT — not affiliated with Meta. Subscription use outside the Muse Code CLI
