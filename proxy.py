@@ -97,6 +97,33 @@ LEDGER_PATH = os.path.join(CONF_DIR, "ledger.jsonl")
 SNAPSHOT_PATH = os.path.join(CONF_DIR, "snapshots.jsonl")
 _usage_lock = threading.Lock()
 _ledger_lock = threading.Lock()
+_tls = threading.local()
+
+
+def _timing_fields(out_tokens):
+    """True TTFT + streaming TPS from this thread's last upstream SSE read.
+
+    ttft_s: seconds from upstream request send to first non-empty text delta.
+    tps: output tokens/sec of the streaming phase (first text -> end);
+    falls back to the end-to-end rate when no text delta was seen (e.g.
+    pure tool-call turns). Nulls when no SSE read happened on this thread.
+    Consumes the stored timing so a later request can never reuse it.
+    """
+    t = getattr(_tls, "sse_timing", None)
+    try:
+        del _tls.sse_timing
+    except AttributeError:
+        pass
+    if not t:
+        return {"ttft_s": None, "tps": None}
+    t_send, t_first, t_end = t
+    ttft = round(t_first - t_send, 2) if t_first else None
+    tps = None
+    if out_tokens and t_first and t_end and t_end > t_first:
+        tps = round(out_tokens / (t_end - t_first), 1)
+    elif out_tokens and t_end and t_end > t_send:
+        tps = round(out_tokens / (t_end - t_send), 1)
+    return {"ttft_s": ttft, "tps": tps}
 
 # opt-in server-side conversation chains: sub_session name -> last response id.
 # Stateless clients are unaffected; only requests carrying "sub_session" use it.
@@ -437,6 +464,8 @@ def _consume_sse(req):
     usage = {}
     rid, model = "", ""
     cur_event = None
+    t_send = time.time()
+    t_first = None
     with urllib.request.urlopen(req, timeout=600) as r:
         for raw_line in r:
             line = raw_line.decode("utf-8", "replace").strip()
@@ -472,12 +501,15 @@ def _consume_sse(req):
             elif etype in ("response.output_text.delta",):
                 delta = d.get("delta", "")
                 if isinstance(delta, str):
+                    if delta and t_first is None:
+                        t_first = time.time()
                     deltas.append(delta)
             # keep id/model hints if completed never arrives
             if not rid and isinstance(d.get("id"), str):
                 rid = d["id"]
             if not model and isinstance(d.get("model"), str):
                 model = d["model"]
+    _tls.sse_timing = (t_send, t_first, time.time())
     if resp_obj is None:
         text = "".join(deltas)
         resp_obj = {"id": rid, "model": model, "usage": usage,
@@ -637,6 +669,15 @@ HARNESS_MAP = {
     "Edit": ("edit_file", {"file_path": "path", "old_string": "find", "new_string": "replace"}),
     "WebFetch": ("web_fetch", {}),
     "WebSearch": ("web_search", {}),
+    # OpenMausBot dropped tools (2026-12-14): model was told these exist,
+    # proxy silently dropped them, turns stuck on retries. Map to nearest
+    # verbatim equivalents; truly unmappable ones (question, subagent,
+    # experimental_image_generate) stay dropped but are named in injected
+    # instructions so the model stops reaching for them.
+    "execute": ("bash", {"script": "command"}),
+    "glob": ("search", {"path": "paths"}),
+    "grep": ("search", {"path": "paths"}),
+    "skill": ("read_skill", {}),
     # Cline (tool names verified against official docs; arg keys best-effort)
     "run_commands": ("bash", {}),
     "read_files": ("read_file", {}),
@@ -686,7 +727,10 @@ def map_tools(harness_tools):
             continue
         if v not in fns:
             fns.append(v)
+        cli_params = (v.get("parameters") or {})
         forward[name] = {"cli": cli_name, "props": props, "req": req,
+                         "cli_props": set((cli_params.get("properties") or {}).keys()),
+                         "cli_req": set(cli_params.get("required") or []),
                          "to_cli": dict(argmap),
                          "to_harness": {c: h for h, c in argmap.items()}}
     ns = [{"type": "namespace", "name": "muse",
@@ -895,6 +939,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     payload["input"] = delta
                     payload["previous_response_id"] = prev
         try:
+            _tls.sse_timing = None
             status, resp, sub = upstream_stream("/responses", payload)
         except RuntimeError as e:
             self._send(500, json.dumps({"error": str(e)}).encode())
@@ -928,7 +973,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     "input_tokens": usage0.get("input_tokens", 0) or 0,
                     "output_tokens": usage0.get("output_tokens", 0) or 0,
                     "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
-                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_req_knobs(req)})
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_timing_fields(usage0.get("output_tokens", 0) or 0), **_req_knobs(req)})
         text = response_text(resp)
         usage = usage0
         status = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
@@ -1014,9 +1059,15 @@ class H(http.server.BaseHTTPRequestHandler):
                    "reasoning": {"effort": effort, "summary": "auto"},
                    "include": ["reasoning.encrypted_content"],
                    "prompt_cache_key": PROXY_CACHE_KEY}
+        if dropped:
+            note = ("Tool availability in this session: the tools %s are NOT available "
+                    "and will fail if called. Use shell/read/write/edit/search instead."
+                    % ", ".join(sorted(set(dropped))))
+            instructions = (instructions + "\n" + note) if instructions else note
         if instructions:
             payload["instructions"] = instructions
         try:
+            _tls.sse_timing = None
             status, resp, sub = upstream_stream("/responses", payload)
         except RuntimeError as e:
             self._send(500, json.dumps({"error": str(e)}).encode())
@@ -1052,13 +1103,55 @@ class H(http.server.BaseHTTPRequestHandler):
                     args = {}
                 if entry is not None:
                     inv, props = entry["to_harness"], entry["props"]
-                    args = {inv.get(k, k): v for k, v in args.items()
-                            if (inv.get(k, k) in props) or not props}
+                    # CLI arg -> harness arg, keep only harness-declared props
+                    hargs = {inv.get(k, k): v for k, v in args.items()}
+                    args = {k: v for k, v in hargs.items() if k in props or not props}
+                    # If filtering dropped everything (harness declared only
+                    # wrapper args like execute.code), fall back unfiltered.
+                    if not args and hargs:
+                        args = hargs
                 ocs.append({"id": c.get("call_id", ""), "type": "function",
                             "function": {"name": hn,
                                          "arguments": json.dumps(args)}})
             # Fail loudly (not silently) if required harness args are missing
             # after translation — e.g. a rename the harness doesn't declare.
+            # Fill synthetic defaults for mapped tools the upstream schema
+            # requires but the harness doesn't declare (bash.description)
+            # or the model omitted; a 400 here wedges the harness turn.
+            _defaults = {"description": "run", "command": "true", "code": "true",
+                         "pattern": "**/*", "name": "", "path": "."}
+            for o in ocs:
+                try:
+                    a = json.loads(o["function"]["arguments"])
+                except ValueError:
+                    a = {}
+                if not isinstance(a, dict):
+                    a = {}
+                changed = False
+                _e = forward.get(o["function"]["name"]) or {}
+                _inv = _e.get("to_harness", {})
+                # execute wrapper: code must carry the bash command/script value
+                if o["function"]["name"] == "execute" and "code" in _e.get("props", set()):
+                    if a.get("code") in (None, "true", ""):
+                        a["code"] = a.get("command") or a.get("script") or a.get("code") or "true"
+                        changed = True
+                for ck in _e.get("cli_req", set()):
+                    hk = _inv.get(ck, ck)
+                    if hk not in a:
+                        # value model emitted under an alias of same cli arg
+                        _src = next((a[k] for k, v in _e.get("to_cli", {}).items() if v == ck and k in a), None)
+                        # also: model may emit cli arg name itself (command) which passes through as-is
+                        if _src is None and ck in a:
+                            _src = a[ck]
+                        a[hk] = _src if _src is not None else _defaults.get(hk, _defaults.get(ck, "run" if ck == "description" else ""))
+                        changed = True
+                for k in _e.get("req", set()):
+                    if k not in a:
+                        a[k] = _defaults.get(k, "")
+                        changed = True
+                # bash verbatim requires description even if harness doesn't
+                if changed:
+                    o["function"]["arguments"] = json.dumps(a)
             bad = []
             for o in ocs:
                 entry = forward.get(o["function"]["name"])
@@ -1068,7 +1161,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     a = json.loads(o["function"]["arguments"])
                 except ValueError:
                     a = {}
-                missing = sorted(entry["req"] - set(a.keys() if isinstance(a, dict) else []))
+                _want = set(entry["req"]) | {entry.get("to_harness", {}).get(c, c) for c in entry.get("cli_req", set())}
+                missing = sorted(_want - set(a.keys() if isinstance(a, dict) else []))
                 if missing:
                     bad.append("%s missing %s" % (o["function"]["name"], ",".join(missing)))
             if bad:
@@ -1088,7 +1182,7 @@ class H(http.server.BaseHTTPRequestHandler):
                         "input_tokens": usage0.get("input_tokens", 0) or 0,
                         "output_tokens": usage0.get("output_tokens", 0) or 0,
                         "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
-                        "cached_tokens": details_in.get("cached_tokens", 0) or 0})
+                        "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_timing_fields(usage0.get("output_tokens", 0) or 0)})
             created = int(time.time())
             cid = resp.get("id", "chatcmpl-sub-%d" % created) or "chatcmpl-sub-%d" % created
             if not stream:
@@ -1133,7 +1227,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     "input_tokens": usage0.get("input_tokens", 0) or 0,
                     "output_tokens": usage0.get("output_tokens", 0) or 0,
                     "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
-                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_req_knobs(req)})
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_timing_fields(usage0.get("output_tokens", 0) or 0), **_req_knobs(req)})
         text = response_text(resp)
         usage = usage0
         status_s = (resp.get("status") or "completed") if isinstance(resp, dict) else "completed"
