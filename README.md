@@ -83,6 +83,13 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   `input_audio.transcript` + `response.done` (text). Verified live
   2026-12-19 streaming JFK clip in 100ms chunks. Limitation: no upstream
   TTS, so responses carry transcript text only, no `response.audio` deltas.
+  Harness sessions: `session.update` may carry `instructions` + `tools`;
+  tool calls return as `response.function_call_arguments.done` /
+  `function_call` output items (chat harness tool bridge unchanged).
+  Ledger: `realtime/transcribe` rows with tokens + `audio_secs`;
+  `/v1/usage/summary` totals include `audio_secs`. Cost (measured
+  2026-12-19): ~170 input + ~700-1300 output (mostly reasoning) tokens
+  per 11s clip, ~7s wall; concurrent sessions fine.
 
 ## Tool calling (verbatim-definition bridge)
 

@@ -336,7 +336,7 @@ def read_summary():
     per_model = {}
     totals = {"calls": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0,
               "reasoning_tokens": 0, "cached_tokens": 0,
-              "images": 0, "image_bytes": 0, "cost_usd": 0.0}
+              "images": 0, "image_bytes": 0, "audio_secs": 0.0, "cost_usd": 0.0}
     first_ts = last_ts = None
     try:
         with open(LEDGER_PATH) as f:
@@ -364,6 +364,10 @@ def read_summary():
             m["errors"] += 1
             totals["errors"] += 1
             continue
+        v = e.get("audio_secs", 0)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            totals["audio_secs"] = totals.get("audio_secs", 0.0) + float(v)
+            m["audio_secs"] = m.get("audio_secs", 0.0) + float(v)
         for k in ("input_tokens", "output_tokens", "reasoning_tokens",
                   "cached_tokens", "images"):
             v = e.get(k, 0)
@@ -950,7 +954,9 @@ class H(http.server.BaseHTTPRequestHandler):
                     et = ev.get("type", "")
                     if et == "session.update":
                         sess = (ev.get("session") or {})
-                        if sess.get("input_audio_format") == "pcm16": pass
+                        self._rt_instructions = sess.get("instructions", "") or ""
+                        self._rt_tools = sess.get("tools") or None
+                        self._rt_model = sess.get("model") or "muse-ember-1.1"
                         send({"type": "session.updated", "session": sess})
                     elif et == "input_audio_buffer.append":
                         try: buf.extend(_b64.b64decode(ev.get("audio", "")))
@@ -958,7 +964,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     elif et == "input_audio_buffer.commit":
                         send({"type": "input_audio_buffer.committed", "item_id": "item_" + uuid.uuid4().hex[:8], "previous_item_id": None})
                         # transcribe immediately and stream result back as a conversation item
-                        self._rt_transcribe(bytes(buf)); buf.clear()
+                        self._rt_transcribe(bytes(buf), getattr(self, "_rt_instructions", ""), getattr(self, "_rt_tools", None), getattr(self, "_rt_model", "muse-ember-1.1")); buf.clear()
                     elif et == "response.create":
                         send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed", "output": []}})
                     elif et == "conversation.item.create":
@@ -968,33 +974,56 @@ class H(http.server.BaseHTTPRequestHandler):
                             if c.get("type") == "input_audio" and c.get("audio"):
                                 try: buf.extend(_b64.b64decode(c["audio"]))
                                 except Exception: pass
-                        if buf: self._rt_transcribe(bytes(buf)); buf.clear()
+                        if buf: self._rt_transcribe(bytes(buf), getattr(self, "_rt_instructions", ""), getattr(self, "_rt_tools", None), getattr(self, "_rt_model", "muse-ember-1.1")); buf.clear()
         except Exception:
             pass
         try: self.close_connection = True
         except Exception: pass
 
-    def _rt_transcribe(self, pcm: bytes):
+    def _rt_transcribe(self, pcm: bytes, instructions="", tools=None, model="muse-ember-1.1"):
+        """Core used by both /v1/realtime WS and (optionally) harness sessions:
+        PCM16 -> wav dataURL -> internal chat. Returns (text, usage_dict).
+        If tools are supplied, tool_calls in the reply are returned verbatim
+        for the harness to execute; ledger records them."""
         def send(obj): _ws_send(self.wfile, json.dumps(obj))
-        if not pcm: return
+        if not pcm: return "", {}
         au = _pcm16_to_wav_b64dataurl(pcm)
-        payload = {"model": "muse-ember-1.1", "messages": [{"role": "user", "content": [
-            {"type": "text", "text": "Transcribe this audio exactly as spoken. Output only the transcript."},
-            {"type": "input_audio", "audio_url": au}]}], "max_tokens": 1000}
-        text = ""
+        sys_text = instructions or "Transcribe this audio exactly as spoken. Output only the transcript."
+        payload = {"model": model, "messages": [
+            {"role": "system", "content": sys_text} if instructions else {"role": "user", "content": sys_text},
+            {"role": "user", "content": [{"type": "input_audio", "audio_url": au}]}],
+            "max_tokens": 2000}
+        if tools: payload["tools"] = tools
+        text = ""; usage = {}; tool_calls = []
         try:
             req = urllib.request.Request("http://%s:%d/v1/chat/completions" % (HOST, PORT),
                 data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Authorization": "Bearer internal"})
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with urllib.request.urlopen(req, timeout=180) as r:
                 j = json.loads(r.read().decode())
-            text = (j.get("choices", [{}])[0].get("message", {}) or {}).get("content", "") or ""
+            msg = (j.get("choices", [{}])[0].get("message", {}) or {})
+            text = msg.get("content", "") or ""
+            usage = j.get("usage", {}) or {}
+            tool_calls = msg.get("tool_calls") or []
         except Exception as e:
-            send({"type": "error", "error": {"message": str(e)[:300], "type": "server_error"}}); return
+            log_ledger({"endpoint": "realtime/transcribe", "model": model, "http": 502, "error": str(e)[:200], "audio_bytes": len(pcm)})
+            send({"type": "error", "error": {"message": str(e)[:300], "type": "server_error"}}); return "", {}
+        log_ledger({"endpoint": "realtime/transcribe", "model": model, "http": 200,
+                    "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+                    "reasoning_tokens": (usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+                    "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens"),
+                    "audio_bytes": len(pcm), "audio_secs": round(len(pcm)/48000.0, 2),
+                    "tool_calls": len(tool_calls)})
         item_id = "item_" + uuid.uuid4().hex[:8]
         send({"type": "conversation.item.created", "item": {"id": item_id, "type": "message", "role": "user",
               "content": [{"type": "input_audio", "transcript": text}]}})
-        send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed",
-              "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}})
+        out = [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+        if tool_calls:
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                out.append({"type": "function_call", "call_id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments")})
+                send({"type": "response.function_call_arguments.done", "call_id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments")})
+        send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed", "output": out, "usage": usage}})
+        return text, usage
 
     def do_GET(self):
         if self.path == "/v1/usage/live" or self.path.startswith("/v1/usage/live?"):
