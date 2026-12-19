@@ -38,7 +38,7 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   Both modes return the token `usage` object; both also carry an extra
   `subscription` block (quota snapshot for that exact call).
   Multimodal input (verified live 2026-12-13): text blocks pass through;
-  `image_url`/`input_image` and `input_video`/`video_url` (data-URLs only —
+  `image_url`/`input_image`, `video_url`/`input_video`, `input_audio`/`audio_url`, and `file`/`input_file` (data-URLs only —
   upstream fetches nothing) are forwarded as `input_image`/`input_video`
   blocks. Ember reads images (test card `BLUE-42` extracted from pixels)
   and 1s video (`red` identified) via ember-1.0. Audio is deliberately NOT
@@ -56,12 +56,22 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   only). Round-the-clock continuity: `snapshots.jsonl` records
   window/weekly % every 5 min (`SUB_PROXY_SNAPSHOT_SECS`) plus a boot
   marker, so meter history exists even with zero traffic.
-- `POST /v1/images/generations` — OpenAI shape (`model`, `prompt`, `size`),
-  sub-backed `muse-image-1.0`, upstream response passed through verbatim
-  (b64 WebP). Verified live 2026-12-13 on the $5 sub: 256x256 in 5.8s.
-  (AssetGen 3D nano/pro have no REST surface — input-image→output-3D only via
-  the CLI agent's async `image_generation` tool jobs, 400 on `/v1/responses`;
-  voice transcribe is WS-only `/v1/asr/*`. Both out of scope for this proxy.)
+- `POST /v1/images/generations` — OpenAI shape; `muse-image-1.0` and
+  `muse-image-2.0` (2.0 needs >=512x512), b64 WebP passthrough. Verified.
+- `POST /v1/images/edits` — OpenAI shape with JSON `images:[{image_url}]`
+  (data-URL); `muse-image-2.0` + `1.0` verified live 2026-12-19.
+- `POST /v1/videos` — Sora shape (async): `model`, `prompt`, `duration`
+  (>=4s), `reference_images:[{image_url}]`. Poll `GET /v1/videos/{id}`,
+  download `GET /v1/videos/{id}/content` (mp4). Verified live: 4s
+  image-conditioned video completed (~20s) and downloaded (2.6MB mp4).
+- `POST /v1/responses` — native passthrough. LLM models (spark/wonder/
+  ember) work; `assetgen-nano-1.0`/`pro-1.0` return upstream 400
+  "does not support chat completions or responses" and `sam-3.1` 429 —
+  probed 2026-12-19: no `/3d`, `/assets`, `/generations` REST surface
+  exists upstream (405/404), so 3D stays CLI-tool-only. Proxy forwards
+  the upstream error verbatim rather than faking a 3D response.
+  Voice transcribe likewise has no REST route (404 on
+  `/audio/transcriptions`; WS `/v1/asr/*` only).
 
 ## Tool calling (verbatim-definition bridge)
 

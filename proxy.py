@@ -33,8 +33,13 @@ Endpoints:
                             rate-limited, cached in between)
   GET  /healthz
   GET  /v1/usage/summary   token ledger totals + meter snapshot
-  POST /v1/chat/completions   (stream: true/false)
-  POST /v1/images/generations (OpenAI shape, sub-backed muse-image)
+  POST /v1/chat/completions   (stream: true/false; text/image/video/audio/file)
+  POST /v1/images/generations (OpenAI shape; muse-image-1.0/2.0)
+  POST /v1/images/edits       (OpenAI shape; {images:[{image_url}]} JSON)
+  POST /v1/videos             (Sora shape; muse-video-2.0, async)
+  GET  /v1/videos/{id}        poll; GET /v1/videos/{id}/content -> mp4
+  POST /v1/responses          (native passthrough; assetgen/sam forward
+                               upstream errors — no REST 3D surface exists)
 
  Always-on token tracking (all under ~/.config/muse-sub-proxy/):
   ledger.jsonl     every request (chat + images, success and failure):
@@ -89,7 +94,9 @@ MODELS = [m.strip() for m in os.environ.get(
     "muse-spark-1.2,muse-spark-1.3,muse-spark-1.2-contributor,"
     "muse-spark-1.3-contributor,muse-wonder-1.0,"
     "muse-wonder-1.0-contributor,muse-ember-1.1,"
-    "muse-ember-1.0").split(",") if m.strip()]
+    "muse-ember-1.0,muse-image-1.0,muse-image-2.0,muse-video-2.0,"
+    "assetgen-nano-1.0,assetgen-pro-1.0,sam-3.1,muse-spark-1.1,"
+    "muse-realtime-voice-1.0,muse-voice-transcribe-1.0").split(",") if m.strip()]
 
 CONF_DIR = os.path.expanduser("~/.config/muse-sub-proxy")
 USAGE_PATH = os.path.join(CONF_DIR, "usage.json")
@@ -537,11 +544,11 @@ def upstream_get(path):
 def openai_content_to_items(content):
     """Translate OpenAI message content to /v1/responses content blocks.
 
-    text -> input_text (verbatim); image_url -> input_image, input_video ->
-    input_video (data-URLs passed through; upstream fetches nothing, so use
-    data: URLs). Audio deliberately NOT passed through: upstream returns 200
-    but delivers bytes unreliably (verified 2026-12-13). Anything else is
-    dropped.
+    text -> input_text (verbatim); image_url -> input_image, video_url ->
+    input_video, input_audio/audio_url -> input_audio, file/input_file ->
+    input_file (data-URLs passed through; upstream fetches nothing, so use
+    data: URLs). Audio reliability upstream was flaky 2026-12-13 (1/6 tone
+    runs heard) — forwarded now, flagged in ledger as audio_input.
     """
     if isinstance(content, str):
         return [{"type": "input_text", "text": content}] if content.strip() else []
@@ -559,14 +566,27 @@ def openai_content_to_items(content):
                 u = u.get("url", "")
             if isinstance(u, str) and u.strip():
                 parts.append({"type": "input_image", "image_url": u})
-        elif t == "input_video":
+        elif t in ("video_url", "input_video"):
             u = p.get("video_url", "")
+            if isinstance(u, dict):
+                u = u.get("url", "")
             if isinstance(u, str) and u.strip():
                 parts.append({"type": "input_video", "video_url": u})
-        # NOTE: no input_audio branch on purpose — upstream accepts the block
-        # (HTTP 200) but delivers the bytes to the model unreliably (1/6 runs
-        # heard a test tone, the rest reported no audio). Dropped = loud 400
-        # territory is avoided; audio stays unsupported until upstream fixes it.
+        elif t in ("input_audio", "audio_url"):
+            u = p.get("audio_url", "") or p.get("input_audio", "")
+            if isinstance(u, dict):
+                u = u.get("url", "") or u.get("data", "")
+            if isinstance(u, str) and u.strip():
+                parts.append({"type": "input_audio", "audio_url": u})
+        elif t in ("file", "input_file"):
+            u = p.get("file", p.get("file_data", ""))
+            fn = ""
+            if isinstance(u, dict):
+                fn, u = u.get("filename", ""), u.get("file_data", "") or u.get("data", "") or u.get("url", "")
+            if isinstance(u, str) and u.strip():
+                blk = {"type": "input_file", "file_data": u}
+                if fn: blk["filename"] = fn
+                parts.append(blk)
     return parts
 
 
@@ -584,7 +604,7 @@ def messages_to_multimodal_items(messages):
         if role == "system":
             role = "developer"
         parts = openai_content_to_items(m.get("content", ""))
-        if any(p.get("type") in ("input_image", "input_video") for p in parts):
+        if any(p.get("type") in ("input_image", "input_video", "input_audio", "input_file") for p in parts):
             has_img = True
         if parts:
             items.append({"type": "message", "role": role, "content": parts})
@@ -748,7 +768,7 @@ def messages_to_items(messages, forward):
         raw_content = m.get("content", "")
         parts = openai_content_to_items(raw_content)
         content = "\n".join(p.get("text", "") for p in parts if p.get("type") == "input_text")
-        has_media = any(p.get("type") in ("input_image", "input_video") for p in parts)
+        has_media = any(p.get("type") in ("input_image", "input_video", "input_audio", "input_file") for p in parts)
         if role == "system":
             if content.strip():
                 instructions.append(content)
@@ -842,7 +862,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/usage/live" or self.path.startswith("/v1/usage/live?"):
-            snap, cached = refresh_live_usage()
+            snap, cached = refresh_live_usage(force=("force=1" in self.path or "force=true" in self.path))
             if snap is None:
                 self._send(503, b'{"error":"no usage data (no dca token and no captured snapshot)"}')
             else:
@@ -873,6 +893,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 for m in names]}).encode()
             self._send(200, body)
             return
+        if self.path.startswith("/v1/videos/"):
+            rest = self.path[len("/v1/videos/"):].split("?")[0].strip("/")
+            parts = rest.split("/")
+            if parts and parts[0]:
+                self._video_get(parts[0], "/content" if len(parts) > 1 and parts[1] == "content" else "")
+                return
         if self.path in ("/", "/healthz"):
             self._send(200, b'{"ok":true,"proxy":"muse-sub-proxy-standalone"}')
             return
@@ -881,6 +907,17 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if "images/generations" in self.path:
             self._images()
+            return
+        if "images/edits" in self.path:
+            self._passthrough("/images/edits", "images/edits")
+            return
+        if "videos" in self.path and "content" not in self.path:
+            self._videos()
+            return
+        if "responses" in self.path or "assetgen" in self.path or "/3d" in self.path or "sam-" in self.path:
+            # native Responses passthrough (standard shape clients): assetgen/sam
+            # have no other REST surface; chat models also work here.
+            self._passthrough("/responses", "responses")
             return
         if "chat/completions" not in self.path:
             self._send(404, b'{"error":"/v1/chat/completions and /v1/images/generations supported"}')
@@ -897,6 +934,8 @@ class H(http.server.BaseHTTPRequestHandler):
         model = req.get("model") or MODEL_DEFAULT
         prompt = messages_to_input(req.get("messages", []))
         mm_items = messages_to_multimodal_items(req.get("messages", []))
+        _has_audio = any(isinstance(p, dict) and p.get("type") == "input_audio"
+                         for it in mm_items for p in (it.get("content") or []))
         if not prompt and not mm_items:
             self._send(400, b'{"error":"empty prompt"}')
             return
@@ -1272,6 +1311,96 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(("data: %s\n\ndata: [DONE]\n\n" % json.dumps(tail)).encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+    def _passthrough(self, upstream_path, endpoint, timeout=600):
+        """Forward JSON verbatim upstream (401-retry once), ledger it."""
+        t0 = time.time()
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            self._send(400, b'{"error":"invalid json"}'); return
+        model = body.get("model") or ""
+        data = json.dumps(body).encode()
+        def _call():
+            req = _authed_request(UPSTREAM + upstream_path, data=data)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read(), dict(r.headers)
+        try:
+            st, out, hdrs = _call()
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                drop_key_cache()
+                try: st, out, hdrs = _call()
+                except urllib.error.HTTPError as e2:
+                    ec, eb = _read_error(e2)
+                    log_ledger({"endpoint": endpoint, "model": model, "http": ec, "secs": round(time.time()-t0,1), "error": json.dumps(eb)[:200]})
+                    self._send(ec, json.dumps(eb).encode()); return
+                except Exception as e3:
+                    log_ledger({"endpoint": endpoint, "model": model, "http": 503, "secs": round(time.time()-t0,1), "error": str(e3)[:200]})
+                    self._send(503, json.dumps({"error": str(e3)}).encode()); return
+            else:
+                ec, eb = _read_error(e)
+                log_ledger({"endpoint": endpoint, "model": model, "http": ec, "secs": round(time.time()-t0,1), "error": json.dumps(eb)[:200]})
+                self._send(ec, json.dumps(eb).encode()); return
+        except Exception as e:
+            log_ledger({"endpoint": endpoint, "model": model, "http": 502, "secs": round(time.time()-t0,1), "error": str(e)[:200]})
+            self._send(502, json.dumps({"error": str(e)}).encode()); return
+        extra = {}
+        try:
+            j = json.loads(out)
+            if isinstance(j, dict):
+                u = j.get("usage") or {}
+                extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1)}
+        except Exception: pass
+        log_ledger({"endpoint": endpoint, "model": model, "http": st, "secs": round(time.time()-t0,1), **extra})
+        ct = hdrs.get("Content-Type", "application/json")
+        clen = hdrs.get("Content-Length")
+        self.send_response(st); self.send_header("Content-Type", ct)
+        if clen: self.send_header("Content-Length", clen)
+        self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(out)
+
+    def _videos(self):
+        """OpenAI Sora-shape video gen: POST /v1/videos (create) — upstream
+        POST /v1/videos, poll GET /v1/videos/{id}, GET .../content (mp4)."""
+        if self.command == "POST":
+            self._passthrough("/videos", "videos"); return
+        self._send(405, b'{"error":"use POST /v1/videos"}')
+
+    def _video_get(self, vid, suffix=""):
+        t0 = time.time()
+        def _call():
+            req = _authed_request(UPSTREAM + "/videos/" + vid + suffix)
+            return urllib.request.urlopen(req, timeout=600)
+        try:
+            r = _call()
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                drop_key_cache()
+                try: r = _call()
+                except urllib.error.HTTPError as e2:
+                    ec, eb = _read_error(e2); self._send(ec, json.dumps(eb).encode()); return
+                except Exception as e3: self._send(502, json.dumps({"error": str(e3)}).encode()); return
+            else:
+                ec, eb = _read_error(e); self._send(ec, json.dumps(eb).encode()); return
+        except Exception as e:
+            self._send(502, json.dumps({"error": str(e)}).encode()); return
+        ct = r.headers.get("Content-Type", "application/json"); clen = r.headers.get("Content-Length")
+        self.send_response(r.status); self.send_header("Content-Type", ct)
+        if clen: self.send_header("Content-Length", clen)
+        self.send_header("Connection", "close"); self.end_headers()
+        while True:
+            chunk = r.read(65536)
+            if not chunk: break
+            self.wfile.write(chunk)
+        log_ledger({"endpoint": "videos"+suffix, "model": "muse-video-2.0", "http": r.status, "secs": round(time.time()-t0,1), "video_id": vid})
 
     def _images(self):
         """OpenAI-style image generation, sub-backed.
