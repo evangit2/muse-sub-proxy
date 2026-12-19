@@ -868,6 +868,44 @@ def _parse_multipart(body, ctype):
     return out
 
 
+
+def _ws_accept(key):
+    import hashlib as _h, base64 as _b
+    return _b.b64encode(_h.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+
+def _ws_read_frame(rfile):
+    """Read one client WS frame -> (opcode, payload bytes). Handles masking, 16/64-bit lengths."""
+    h = rfile.read(2)
+    if len(h) < 2: return None, b""
+    fin_op = h[0]; opcode = fin_op & 0x0F; masked = h[1] & 0x80; ln = h[1] & 0x7F
+    if ln == 126:
+        ln = int.from_bytes(rfile.read(2), "big")
+    elif ln == 127:
+        ln = int.from_bytes(rfile.read(8), "big")
+    mask = rfile.read(4) if masked else b""
+    data = b""
+    while len(data) < ln:
+        chunk = rfile.read(ln - len(data))
+        if not chunk: break
+        data += chunk
+    if masked and mask:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return opcode, data
+
+def _ws_send(wfile, payload, opcode=1):
+    if isinstance(payload, str): payload = payload.encode()
+    ln = len(payload); header = bytes([0x80 | opcode])
+    if ln < 126: header += bytes([ln])
+    elif ln < 65536: header += bytes([126]) + ln.to_bytes(2, "big")
+    else: header += bytes([127]) + ln.to_bytes(8, "big")
+    wfile.write(header + payload); wfile.flush()
+
+def _pcm16_to_wav_b64dataurl(pcm: bytes, rate=24000):
+    import io as _io, wave as _wave, base64 as _b64
+    buf = _io.BytesIO(); w = _wave.open(buf, "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+    w.writeframes(pcm); w.close()
+    return "data:audio/wav;base64," + _b64.b64encode(buf.getvalue()).decode()
+
 class H(http.server.BaseHTTPRequestHandler):
     def handle_expect_100(self):
         self.send_response_only(100); self.end_headers(); return True
@@ -881,6 +919,82 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+
+    def _realtime(self):
+        """OpenAI-Realtime-shaped WS endpoint: /v1/realtime?model=...
+        Client events: session.update, input_audio_buffer.append {audio:b64 PCM16},
+        input_audio_buffer.commit, response.create.
+        Server events: session.created/updated, conversation.item.created
+        (audio transcript), response.done {text}. No upstream TTS: response
+        carries transcript text only (documented limitation)."""
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self._send(400, b'{"error":"missing Sec-WebSocket-Key"}'); return
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", _ws_accept(key)); self.end_headers()
+        import base64 as _b64
+        buf = bytearray(); rate = 24000
+        def send(obj): _ws_send(self.wfile, json.dumps(obj))
+        send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "model": "muse-realtime-voice-1.0", "modalities": ["text", "audio"], "input_audio_format": "pcm16", "sample_rate": rate}})
+        try:
+            while True:
+                opcode, data = _ws_read_frame(self.rfile)
+                if opcode is None: break
+                if opcode == 8: break
+                if opcode == 9: _ws_send(self.wfile, data, opcode=10); continue
+                if opcode in (1, 2):
+                    try: ev = json.loads(data.decode(errors="replace"))
+                    except Exception: continue
+                    et = ev.get("type", "")
+                    if et == "session.update":
+                        sess = (ev.get("session") or {})
+                        if sess.get("input_audio_format") == "pcm16": pass
+                        send({"type": "session.updated", "session": sess})
+                    elif et == "input_audio_buffer.append":
+                        try: buf.extend(_b64.b64decode(ev.get("audio", "")))
+                        except Exception: pass
+                    elif et == "input_audio_buffer.commit":
+                        send({"type": "input_audio_buffer.committed", "item_id": "item_" + uuid.uuid4().hex[:8], "previous_item_id": None})
+                        # transcribe immediately and stream result back as a conversation item
+                        self._rt_transcribe(bytes(buf)); buf.clear()
+                    elif et == "response.create":
+                        send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed", "output": []}})
+                    elif et == "conversation.item.create":
+                        item = ev.get("item") or {}
+                        content = item.get("content") or []
+                        for c in content:
+                            if c.get("type") == "input_audio" and c.get("audio"):
+                                try: buf.extend(_b64.b64decode(c["audio"]))
+                                except Exception: pass
+                        if buf: self._rt_transcribe(bytes(buf)); buf.clear()
+        except Exception:
+            pass
+        try: self.close_connection = True
+        except Exception: pass
+
+    def _rt_transcribe(self, pcm: bytes):
+        def send(obj): _ws_send(self.wfile, json.dumps(obj))
+        if not pcm: return
+        au = _pcm16_to_wav_b64dataurl(pcm)
+        payload = {"model": "muse-ember-1.1", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Transcribe this audio exactly as spoken. Output only the transcript."},
+            {"type": "input_audio", "audio_url": au}]}], "max_tokens": 1000}
+        text = ""
+        try:
+            req = urllib.request.Request("http://%s:%d/v1/chat/completions" % (HOST, PORT),
+                data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Authorization": "Bearer internal"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                j = json.loads(r.read().decode())
+            text = (j.get("choices", [{}])[0].get("message", {}) or {}).get("content", "") or ""
+        except Exception as e:
+            send({"type": "error", "error": {"message": str(e)[:300], "type": "server_error"}}); return
+        item_id = "item_" + uuid.uuid4().hex[:8]
+        send({"type": "conversation.item.created", "item": {"id": item_id, "type": "message", "role": "user",
+              "content": [{"type": "input_audio", "transcript": text}]}})
+        send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed",
+              "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}})
 
     def do_GET(self):
         if self.path == "/v1/usage/live" or self.path.startswith("/v1/usage/live?"):
@@ -921,6 +1035,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if parts and parts[0]:
                 self._video_get(parts[0], "/content" if len(parts) > 1 and parts[1] == "content" else "")
                 return
+        if self.path.startswith("/v1/realtime"):
+            self._realtime(); return
         if self.path in ("/", "/healthz"):
             self._send(200, b'{"ok":true,"proxy":"muse-sub-proxy-standalone"}')
             return

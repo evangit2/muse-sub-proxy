@@ -77,6 +77,12 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   test clip, matching the CLI transcript. Optional local faster-whisper
   route via `SUB_PROXY_WHISPER=1`. `POST /v1/audio/speech` returns an
   honest 501 (no upstream TTS surface; use local piper/espeak).
+- `WS /v1/realtime?model=muse-realtime-voice-1.0` — OpenAI-Realtime-shaped
+  WebSocket: `session.update`, `input_audio_buffer.append` (b64 PCM16),
+  `input_audio_buffer.commit` -> `conversation.item.created` with
+  `input_audio.transcript` + `response.done` (text). Verified live
+  2026-12-19 streaming JFK clip in 100ms chunks. Limitation: no upstream
+  TTS, so responses carry transcript text only, no `response.audio` deltas.
 
 ## Tool calling (verbatim-definition bridge)
 
