@@ -1562,7 +1562,9 @@ class H(http.server.BaseHTTPRequestHandler):
             j = json.loads(out)
             if isinstance(j, dict):
                 u = j.get("usage") or {}
-                extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1)}
+                extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1),
+                         "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
+                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images")}
         except Exception: pass
         log_ledger({"endpoint": endpoint, "model": model, "http": st, "secs": round(time.time()-t0,1), **extra})
         ct = hdrs.get("Content-Type", "application/json")
@@ -1751,6 +1753,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(502, json.dumps({"error": "upstream: %s" % e}).encode())
             return
         n, nbytes = 0, 0
+        _u = {}
+        try:
+            _u = json.loads(out).get("usage") or {}
+        except Exception: pass
         try:
             items = (json.loads(out).get("data", []) or [])
             n = len(items)
@@ -1761,7 +1767,8 @@ class H(http.server.BaseHTTPRequestHandler):
             pass
         log_ledger({"endpoint": "images/generations", "model": model,
                     "http": st, "secs": round(time.time() - t0, 1),
-                    "images": n, "image_bytes": nbytes})
+                    "images": n, "image_bytes": nbytes,
+                    "input_tokens": _u.get("input_tokens"), "output_tokens": _u.get("output_tokens")})
         self.send_response(st)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
