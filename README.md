@@ -70,8 +70,13 @@ LaunchAgent: `cp com.muse-sub-proxy.plist ~/Library/LaunchAgents/ && launchctl l
   probed 2026-12-19: no `/3d`, `/assets`, `/generations` REST surface
   exists upstream (405/404), so 3D stays CLI-tool-only. Proxy forwards
   the upstream error verbatim rather than faking a 3D response.
-  Voice transcribe likewise has no REST route (404 on
-  `/audio/transcriptions`; WS `/v1/asr/*` only).
+  Voice: upstream `muse voice transcribe` is WS-only, but the proxy now
+  exposes OpenAI `POST /v1/audio/transcriptions` (multipart `file`,
+  `model=whisper-1` or any muse LLM id, `response_format=json|text`)
+  implemented via LLM audio input — verified live 2026-12-19 on the JFK
+  test clip, matching the CLI transcript. Optional local faster-whisper
+  route via `SUB_PROXY_WHISPER=1`. `POST /v1/audio/speech` returns an
+  honest 501 (no upstream TTS surface; use local piper/espeak).
 
 ## Tool calling (verbatim-definition bridge)
 

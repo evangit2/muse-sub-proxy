@@ -38,6 +38,9 @@ Endpoints:
   POST /v1/images/edits       (OpenAI shape; {images:[{image_url}]} JSON)
   POST /v1/videos             (Sora shape; muse-video-2.0, async)
   GET  /v1/videos/{id}        poll; GET /v1/videos/{id}/content -> mp4
+  POST /v1/audio/transcriptions (OpenAI multipart; LLM-audio transcription,
+                               optional local faster-whisper via SUB_PROXY_WHISPER=1)
+  POST /v1/audio/speech       (501: no upstream TTS surface)
   POST /v1/responses          (native passthrough; assetgen/sam forward
                                upstream errors — no REST 3D surface exists)
 
@@ -849,7 +852,26 @@ def _req_knobs(req):
     return {"req_max_tokens": mt, "req_effort": ef or "(not set)"}
 
 
+def _parse_multipart(body, ctype):
+    """Minimal multipart/form-data parser -> {field: (filename, bytes)}."""
+    import re as _re
+    m = _re.search(r"boundary=([^;]+)", ctype or "")
+    if not m: return {}
+    bnd = m.group(1).strip().strip('"').encode()
+    out = {}
+    for part in body.split(b"--" + bnd):
+        if b"\r\n\r\n" not in part: continue
+        head, data = part.split(b"\r\n\r\n", 1)
+        data = data.rstrip(b"\r\n")
+        nm = _re.search(rb'name="([^"]+)"', head); fn = _re.search(rb'filename="([^"]*)"', head)
+        if nm: out[nm.group(1).decode()] = ((fn.group(1).decode() if fn else ""), data)
+    return out
+
+
 class H(http.server.BaseHTTPRequestHandler):
+    def handle_expect_100(self):
+        self.send_response_only(100); self.end_headers(); return True
+
     protocol_version = "HTTP/1.1"
 
     def _send(self, code, body: bytes, ctype="application/json"):
@@ -905,6 +927,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
+        if "audio/transcriptions" in self.path:
+            self._transcriptions(); return
+        if "audio/speech" in self.path:
+            self._speech(); return
         if "images/generations" in self.path:
             self._images()
             return
@@ -1313,6 +1339,7 @@ class H(http.server.BaseHTTPRequestHandler):
             pass
 
 
+
     def _passthrough(self, upstream_path, endpoint, timeout=600):
         """Forward JSON verbatim upstream (401-retry once), ledger it."""
         t0 = time.time()
@@ -1401,6 +1428,72 @@ class H(http.server.BaseHTTPRequestHandler):
             if not chunk: break
             self.wfile.write(chunk)
         log_ledger({"endpoint": "videos"+suffix, "model": "muse-video-2.0", "http": r.status, "secs": round(time.time()-t0,1), "video_id": vid})
+
+
+    def _transcriptions(self):
+        """OpenAI POST /v1/audio/transcriptions. Multipart file -> LLM audio
+        transcription via chat (upstream has no REST ASR; CLI voice is WS).
+        Falls back to local faster-whisper if SUB_PROXY_WHISPER=1."""
+        t0 = time.time()
+        try: length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError: length = 0
+        body = self.rfile.read(length) if length else b""
+        fields = _parse_multipart(body, self.headers.get("Content-Type", ""))
+        f = fields.get("file")
+        if not f or not f[1]:
+            self._send(400, b'{"error":{"message":"missing file field","type":"invalid_request_error"}}'); return
+        fname, data = f
+        model = (fields.get("model", ("", b"muse-ember-1.1"))[1] or b"muse-ember-1.1").decode(errors="replace")
+        if model.startswith("muse-voice") or model.startswith("muse-realtime") or model.startswith("whisper"):
+            model = os.environ.get("SUB_PROXY_TRANSCRIBE_MODEL", "muse-ember-1.1")
+        text = ""
+        if os.environ.get("SUB_PROXY_WHISPER") == "1":
+            try:
+                import io as _io, subprocess as _sp, tempfile as _tf
+                with _tf.NamedTemporaryFile(suffix=".audio", delete=False) as tf:
+                    tf.write(data); path = tf.name
+                # faster-whisper CLI-less path: use python -m if installed, else ffmpeg->wav + whisper module
+                out = _sp.run(["python3", "-c",
+                    "import sys;from faster_whisper import WhisperModel;m=WhisperModel('tiny',device='cpu');segs,_=m.transcribe(sys.argv[1]);print(' '.join(s.text for s in segs))",
+                    path], capture_output=True, text=True, timeout=300)
+                text = out.stdout.strip()
+            except Exception as e:
+                text = ""
+        if not text:
+            import base64 as _b64
+            ext = (fname.rsplit(".",1)[-1].lower() if "." in fname else "wav")
+            mime = {"wav":"audio/wav","mp3":"audio/mpeg","m4a":"audio/mp4","ogg":"audio/ogg","webm":"audio/webm","flac":"audio/flac"}.get(ext, "audio/wav")
+            au = "data:%s;base64,%s" % (mime, _b64.b64encode(data).decode())
+            payload = {"model": model, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Transcribe this audio exactly as spoken. Output only the transcript, no commentary."},
+                {"type": "input_audio", "audio_url": au}]}], "max_tokens": 2000}
+            # internal chat path: reuse by direct upstream call shape used in _chat via _authed_request + SSE parse is complex;
+            # simplest: loopback to self chat endpoint on same port
+            try:
+                req = urllib.request.Request("http://%s:%d/v1/chat/completions" % (HOST, PORT),
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type":"application/json","Authorization":"Bearer internal"})
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    j = json.loads(r.read().decode())
+                text = (j.get("choices",[{}])[0].get("message",{}) or {}).get("content","") or ""
+            except Exception as e:
+                log_ledger({"endpoint": "audio/transcriptions", "model": model, "http": 502, "secs": round(time.time()-t0,1), "error": str(e)[:200]})
+                self._send(502, json.dumps({"error": {"message": str(e)[:200], "type": "server_error"}}).encode()); return
+        # OpenAI response_format json (default) / text / verbose_json(simplified)
+        fmt = (fields.get("response_format", ("", b"json"))[1] or b"json").decode(errors="replace")
+        log_ledger({"endpoint": "audio/transcriptions", "model": model, "http": 200, "secs": round(time.time()-t0,1), "audio_bytes": len(data)})
+        if fmt == "text":
+            self._send(200, text.encode(), ctype="text/plain"); return
+        self._send(200, json.dumps({"text": text}).encode())
+
+    def _speech(self):
+        """OpenAI POST /v1/audio/speech. Upstream LLM models have no TTS REST
+        surface (probed 2026-12-19); returns honest 501 naming piper/espeak."""
+        try: length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError: length = 0
+        try: self.rfile.read(length) if length else b""
+        except Exception: pass
+        self._send(501, b'{"error":{"message":"TTS not available upstream for muse models (no REST TTS surface probed); install piper/espeak locally for /v1/audio/speech","type":"not_implemented"}}')
 
     def _images(self):
         """OpenAI-style image generation, sub-backed.
