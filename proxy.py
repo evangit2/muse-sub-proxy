@@ -289,6 +289,28 @@ def refresh_live_usage(force=False):
 # 2026-12-14. Applied ONLY to ember-1.1 entries; other models get no
 # cost_usd (rates unknown - never guess).
 EMBER_11_RATES = {"uncached": 0.07, "cached": 0.002, "output": 0.35}
+# Per-unit estimates for non-token endpoints (no upstream price list exists;
+# these are order-of-magnitude planning numbers, flagged cost_est=1 in ledger):
+COST_ESTIMATES = {
+    "image_gen_usd_per_image": 0.04,   # muse-image-1.0/2.0, 512px class
+    "image_edit_usd_per_image": 0.04,
+    "video_usd_per_output_sec": 0.10,  # muse-video-2.0 output seconds
+    "audio_transcribe_usd_per_min": 0.006,  # LLM-audio route at ember rates, ~11s clip ~1.2k tok
+}
+def _cost_for(entry):
+    """Return (cost_usd, cost_est_flag). Token cost only for ember-1.1 (user-verified rates)."""
+    if entry.get("model") == "muse-ember-1.1" and (entry.get("input_tokens") or entry.get("output_tokens")):
+        return None, 0  # computed in log_ledger
+    ep = entry.get("endpoint", "")
+    if ep == "images/generations" and entry.get("images"):
+        return round(int(entry["images"]) * COST_ESTIMATES["image_gen_usd_per_image"], 6), 1
+    if ep == "images/edits":
+        return COST_ESTIMATES["image_edit_usd_per_image"], 1
+    if ep == "videos" and entry.get("video_seconds"):
+        return round(float(entry["video_seconds"]) * COST_ESTIMATES["video_usd_per_output_sec"], 6), 1
+    if ep in ("audio/transcriptions", "realtime/transcribe") and entry.get("audio_secs"):
+        return round(float(entry["audio_secs"]) / 60.0 * COST_ESTIMATES["audio_transcribe_usd_per_min"], 6), 1
+    return None, 0
 
 
 def log_ledger(entry):
@@ -324,6 +346,13 @@ def log_ledger(entry):
                                              + co / 1e6 * r["output"], 6)
         except Exception:
             pass
+        try:
+            if "cost_usd" not in entry:
+                c, est = _cost_for(entry)
+                if c is not None:
+                    entry["cost_usd"] = c; entry["cost_est"] = est
+        except Exception:
+            pass
         with _ledger_lock:
             with open(LEDGER_PATH, "a") as f:
                 f.write(json.dumps(entry) + "\n")
@@ -336,7 +365,7 @@ def read_summary():
     per_model = {}
     totals = {"calls": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0,
               "reasoning_tokens": 0, "cached_tokens": 0,
-              "images": 0, "image_bytes": 0, "audio_secs": 0.0, "cost_usd": 0.0}
+              "images": 0, "image_bytes": 0, "audio_secs": 0.0, "video_seconds": 0.0, "cost_usd": 0.0, "cost_est_usd": 0.0}
     first_ts = last_ts = None
     try:
         with open(LEDGER_PATH) as f:
@@ -353,7 +382,7 @@ def read_summary():
         key = "%s/%s" % (e.get("endpoint", "?"), e.get("model", "?"))
         m = per_model.setdefault(key, {"calls": 0, "errors": 0, "input_tokens": 0,
                                        "output_tokens": 0, "reasoning_tokens": 0,
-                                       "cached_tokens": 0, "images": 0, "cost_usd": 0.0})
+                                       "cached_tokens": 0, "images": 0, "audio_secs": 0.0, "video_seconds": 0.0, "cost_usd": 0.0, "cost_est_usd": 0.0})
         m["calls"] += 1
         totals["calls"] += 1
         ts = e.get("ts")
@@ -377,6 +406,9 @@ def read_summary():
         v = e.get("image_bytes", 0)
         if isinstance(v, int):
             totals["image_bytes"] += v
+        if e.get("cost_est"):
+            m["cost_est_usd"] = m.get("cost_est_usd", 0.0) + float(e.get("cost_usd") or 0)
+            totals["cost_est_usd"] = totals.get("cost_est_usd", 0.0) + float(e.get("cost_usd") or 0)
         if "cost_usd" in e:
             v = e["cost_usd"]
         elif e.get("model") == "muse-ember-1.1":
@@ -1614,6 +1646,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 {"type": "input_audio", "audio_url": au}]}], "max_tokens": 2000}
             # internal chat path: reuse by direct upstream call shape used in _chat via _authed_request + SSE parse is complex;
             # simplest: loopback to self chat endpoint on same port
+            usage = {}
             try:
                 req = urllib.request.Request("http://%s:%d/v1/chat/completions" % (HOST, PORT),
                     data=json.dumps(payload).encode(),
@@ -1621,12 +1654,21 @@ class H(http.server.BaseHTTPRequestHandler):
                 with urllib.request.urlopen(req, timeout=300) as r:
                     j = json.loads(r.read().decode())
                 text = (j.get("choices",[{}])[0].get("message",{}) or {}).get("content","") or ""
+                usage = j.get("usage", {}) or {}
             except Exception as e:
                 log_ledger({"endpoint": "audio/transcriptions", "model": model, "http": 502, "secs": round(time.time()-t0,1), "error": str(e)[:200]})
                 self._send(502, json.dumps({"error": {"message": str(e)[:200], "type": "server_error"}}).encode()); return
         # OpenAI response_format json (default) / text / verbose_json(simplified)
         fmt = (fields.get("response_format", ("", b"json"))[1] or b"json").decode(errors="replace")
-        log_ledger({"endpoint": "audio/transcriptions", "model": model, "http": 200, "secs": round(time.time()-t0,1), "audio_bytes": len(data)})
+        _dur = 0.0
+        try:
+            import subprocess as _sp2
+            _o = _sp2.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "/dev/stdin"], input=data, capture_output=True, timeout=20)
+            _dur = float(_o.stdout.decode().strip() or 0)
+        except Exception:
+            _dur = round(len(data) / 32000.0, 2)
+        log_ledger({"endpoint": "audio/transcriptions", "model": model, "http": 200, "secs": round(time.time()-t0,1), "audio_bytes": len(data), "audio_secs": _dur,
+                    "input_tokens": (usage.get("input_tokens") if 'usage' in dir() else None), "output_tokens": (usage.get("output_tokens") if 'usage' in dir() else None)})
         if fmt == "text":
             self._send(200, text.encode(), ctype="text/plain"); return
         self._send(200, json.dumps({"text": text}).encode())
