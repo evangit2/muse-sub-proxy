@@ -719,6 +719,31 @@ HARNESS_MAP = {
     "read": ("read_file", {}),
     "write": ("write_file", {}),
     "edit": ("edit_file", {"oldString": "find", "newString": "replace"}),
+    # Hermes Agent (tool names from its registry; arg keys best-effort,
+    # passthrough by default so unknown keys survive to the CLI schema)
+    "terminal": ("bash", {"command": "command"}),
+    "process_manage": ("bash_input", {}),
+    "execute_code": ("bash", {"command": "command"}),
+    "read_file": ("read_file", {"path": "path"}),
+    "write_file": ("write_file", {"path": "path"}),
+    "patch": ("edit_file", {"path": "path", "old_string": "find", "new_string": "replace"}),
+    "search_files": ("search", {"path": "paths"}),
+    "web_search": ("web_search", {}),
+    "web_extract": ("web_fetch", {}),
+    "vision_analyze": ("read_file", {"path": "path"}),
+    "image_generate": ("read_file", {"path": "path"}),
+    "skills_list": ("read_skill", {}),
+    "skill_view": ("read_skill", {"name": "name"}),
+    "skill_manage": ("read_skill", {}),
+    "session_search": ("search", {"path": "paths"}),
+    "todo_list": ("write_todos", {}),
+    "cronjob_manage": ("cron_list", {}),
+    "memory": ("read_memory", {}),
+    "text_to_speech": ("read_file", {"path": "path"}),
+    "clarify": ("read_file", {"path": "path"}),
+    "computer_use": ("bash", {"command": "command"}),
+    "delegate_task": ("subagent_spawn", {}),
+    "browser_exec": ("bash", {"command": "command"}),
     "webfetch": ("web_fetch", {}),
     "websearch": ("web_search", {}),
     # Claude Code (tool names + arg keys verified against official agent SDK docs)
@@ -971,9 +996,19 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", _ws_accept(key)); self.end_headers()
         import base64 as _b64
+        from urllib.parse import urlparse as _up2, parse_qs as _pq2
+        self._rt_intent = (_pq2(_up2(self.path).query).get("intent") or [""])[0]
         buf = bytearray(); rate = 24000
         def send(obj): _ws_send(self.wfile, json.dumps(obj))
-        send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "model": "muse-realtime-voice-1.0", "modalities": ["text", "audio"], "input_audio_format": "pcm16", "sample_rate": rate}})
+        from urllib.parse import urlparse as _up, parse_qs as _pq
+        _q = _pq(_up(self.path).query)
+        _intent = (_q.get("intent") or [""])[0]
+        if _intent == "transcription":
+            send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "object": "realtime.transcription_session",
+                  "type": "transcription", "model": (_q.get("model") or ["muse-voice-transcribe-1.0"])[0],
+                  "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}, "transcription": {"model": "muse-voice-transcribe-1.0"}, "turn_detection": None}}}})
+        else:
+            send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "model": "muse-realtime-voice-1.0", "modalities": ["text", "audio"], "input_audio_format": "pcm16", "sample_rate": rate}})
         try:
             while True:
                 opcode, data = _ws_read_frame(self.rfile)
@@ -1024,7 +1059,7 @@ class H(http.server.BaseHTTPRequestHandler):
         payload = {"model": model, "messages": [
             {"role": "system", "content": sys_text} if instructions else {"role": "user", "content": sys_text},
             {"role": "user", "content": [{"type": "input_audio", "audio_url": au}]}],
-            "max_tokens": 2000}
+            "max_tokens": 8000, "reasoning_effort": "minimal"}
         if tools: payload["tools"] = tools
         text = ""; usage = {}; tool_calls = []
         try:
@@ -1046,6 +1081,10 @@ class H(http.server.BaseHTTPRequestHandler):
                     "audio_bytes": len(pcm), "audio_secs": round(len(pcm)/48000.0, 2),
                     "tool_calls": len(tool_calls)})
         item_id = "item_" + uuid.uuid4().hex[:8]
+        if getattr(self, "_rt_intent", "") == "transcription":
+            send({"type": "conversation.item.input_audio_transcription.delta", "item_id": item_id, "content_index": 0, "delta": text})
+            send({"type": "conversation.item.input_audio_transcription.completed", "item_id": item_id, "content_index": 0, "transcript": text})
+            return text, usage
         send({"type": "conversation.item.created", "item": {"id": item_id, "type": "message", "role": "user",
               "content": [{"type": "input_audio", "transcript": text}]}})
         out = [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
