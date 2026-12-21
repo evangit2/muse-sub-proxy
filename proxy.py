@@ -2161,6 +2161,96 @@ def _responses_input_to_chat(inp, instructions=None):
         # reasoning items dropped (opaque/one-way)
     return msgs
 
+# --- Hosted web search / scrape (sub-backed, standard shapes) ------------
+# Upstream has no REST search/scrape surface (probed 2026-12-21: /search,
+# /fetch, /scrape all 404). The sub DOES expose server-side search via the
+# Responses hosted tools web_search_preview / web_search. These helpers run
+# that hosted tool upstream and project the result into the standard
+# client-facing shapes harnesses consume:
+#   GET|POST /v1/search            SearXNG-compatible JSON
+#   POST     /v1/web/search        Tavily-style JSON
+#   POST     /v1/web/fetch         Tavily extract / Jina-reader-style JSON
+# Cost note: hosted search is heavy (one probe: ~128k input tok). Ledgered.
+
+def _hosted_search(query, model, max_results=5):
+    """Run upstream hosted web_search. Returns (results, usage, sub, status)."""
+    payload = {"model": model, "stream": True, "store": False,
+               "input": [{"role": "user", "content":
+                          "Search the web for: " + str(query)[:1000] +
+                          ". Give the top results with titles, URLs and one-line snippets."}],
+               "tools": [{"type": "web_search_preview"}],
+               "tool_choice": "auto"}
+    status, resp, sub = upstream_stream("/responses", payload)
+    results, seen = [], set()
+    usage = (resp.get("usage") or {}) if isinstance(resp, dict) else {}
+    if status // 100 != 2:
+        return [], usage, sub, status
+    for item in ((resp.get("output") or []) if isinstance(resp, dict) else []):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "web_search_call":
+            act = item.get("action") or {}
+            if act.get("type") == "open_page" and act.get("url"):
+                u = act["url"]
+                if u not in seen:
+                    seen.add(u)
+                    results.append({"title": u, "url": u, "snippet": "", "published": None})
+        elif item.get("type") == "message":
+            for c in (item.get("content") or []):
+                for a in (c.get("annotations") or []):
+                    if isinstance(a, dict) and a.get("type") == "url_citation" and a.get("url"):
+                        u = a["url"]
+                        if u not in seen:
+                            seen.add(u)
+                            results.append({"title": a.get("title") or u, "url": u,
+                                            "snippet": "", "published": None})
+    text = response_text(resp) if isinstance(resp, dict) else ""
+    for r in results:
+        r["snippet"] = _snippet_for(text, r["url"])[:300]
+    return results[:max(1, min(int(max_results or 5), 20))], usage, sub, status
+
+
+def _snippet_for(text, url):
+    if not text or not url:
+        return ""
+    try:
+        host = urllib.parse.urlparse(url).netloc
+    except Exception:
+        return ""
+    for line in text.splitlines():
+        if host and host in line:
+            return line.strip()
+    return ""
+
+
+def _hosted_fetch(url, model, fmt="markdown"):
+    """Fetch one URL server-side via hosted search open_page."""
+    payload = {"model": model, "stream": True, "store": False,
+               "input": [{"role": "user", "content":
+                          "Open this exact URL with web search and return its main content as %s: %s" % (fmt, str(url)[:2000])}],
+               "tools": [{"type": "web_search_preview"}],
+               "tool_choice": "auto"}
+    status, resp, sub = upstream_stream("/responses", payload)
+    usage = (resp.get("usage") or {}) if isinstance(resp, dict) else {}
+    text = response_text(resp) if isinstance(resp, dict) else ""
+    final = url
+    if isinstance(resp, dict):
+        for item in (resp.get("output") or []):
+            if isinstance(item, dict) and item.get("type") == "web_search_call":
+                act = item.get("action") or {}
+                if act.get("type") == "open_page" and act.get("url"):
+                    final = act["url"]
+                    break
+    return text, final, usage, sub, status
+
+
+def _search_model(req):
+    m = (req.get("model") or "") if isinstance(req, dict) else ""
+    if not m or m.startswith(("gpt-", "whisper", "text-")):
+        m = os.environ.get("SUB_PROXY_SEARCH_MODEL", "muse-ember-1.1")
+    return m
+
+
 class H(http.server.BaseHTTPRequestHandler):
     def handle_expect_100(self):
         self.send_response_only(100); self.end_headers(); return True
@@ -2176,6 +2266,106 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+
+    def _web_search_api(self):
+        """Standard search/scrape APIs backed by the sub hosted search tool.
+
+        GET  /v1/search?q=...&format=json[&pageno=1]        SearXNG shape
+        POST /v1/search {q|query, ...}                      SearXNG shape
+        POST /v1/web/search {query, max_results, ...}       Tavily shape
+        POST /v1/web/fetch {urls:[...]|url, format}         Tavily extract shape
+        GET  /v1/web/fetch?url=...                          Jina-reader-ish JSON
+        Auth: any Bearer (proxy convention). Heavy upstream: ledgered."""
+        t0 = time.time()
+        q = ""
+        max_results = 5
+        urls = []
+        fmt = "markdown"
+        model = os.environ.get("SUB_PROXY_SEARCH_MODEL", "muse-ember-1.1")
+        if self.command == "GET":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = (qs.get("q") or qs.get("query") or [""])[0]
+            try:
+                max_results = int((qs.get("count") or qs.get("max_results") or ["5"])[0])
+            except Exception:
+                pass
+            if qs.get("url"):
+                urls = [qs["url"][0]]
+            if qs.get("model"):
+                model = _search_model({"model": qs["model"][0]})
+        else:
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                length = 0
+            try:
+                body = json.loads(self.rfile.read(length) if length else b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError
+            except Exception:
+                self._send(400, b'{"error":{"message":"invalid json","type":"invalid_request_error"}}'); return
+            q = str(body.get("q") or body.get("query") or "")
+            max_results = body.get("max_results") or body.get("count") or body.get("maxResults") or 5
+            try:
+                max_results = int(max_results)
+            except Exception:
+                max_results = 5
+            fmt = body.get("format") or fmt
+            model = _search_model(body)
+            if body.get("urls"):
+                urls = [str(u) for u in body["urls"]][:5] if isinstance(body["urls"], list) else [str(body["urls"])]
+            elif body.get("url"):
+                urls = [str(body["url"])]
+        is_fetch = bool(urls) and ("/fetch" in self.path or "/extract" in self.path or "/scrape" in self.path)
+        if is_fetch:
+            outs = []
+            usage = {}
+            for u in urls[:5]:
+                text, final, usage, sub, status = _hosted_fetch(u, model, fmt)
+                if isinstance(sub, dict):
+                    save_usage(sub, model)
+                if status // 100 != 2:
+                    outs.append({"url": u, "failed": True, "error": "upstream %s" % status})
+                else:
+                    outs.append({"url": final, "raw_content": text, "content": text,
+                                 "title": text.splitlines()[0][:120] if text else u})
+            log_ledger({"endpoint": "web/fetch", "model": model, "http": 200,
+                        "secs": round(time.time() - t0, 1), "urls": len(outs),
+                        "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")})
+            if len(outs) == 1 and "/web/fetch" in self.path and self.command == "GET":
+                self._send(200, json.dumps({"url": outs[0]["url"], "content": outs[0].get("content", ""), "title": outs[0].get("title", "")}).encode())
+            elif urls and len(urls) == 1 and "urls" not in (str(self.path)):
+                self._send(200, json.dumps({"results": [{"url": o["url"], "raw_content": o.get("raw_content", ""), "content": o.get("content", "")} for o in outs]}).encode())
+            else:
+                self._send(200, json.dumps({"results": outs}).encode())
+            return
+        if not q.strip():
+            self._send(400, b'{"error":{"message":"missing q/query","type":"invalid_request_error"}}'); return
+        results, usage, sub, status = _hosted_search(q, model, max_results)
+        if isinstance(sub, dict):
+            save_usage(sub, model)
+        log_ledger({"endpoint": "web/search", "model": model, "http": status,
+                    "secs": round(time.time() - t0, 1), "results": len(results),
+                    "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens")})
+        if status // 100 != 2:
+            self._send(status if status >= 400 else 502,
+                       json.dumps({"error": {"message": "upstream search failed (%s)" % status, "type": "upstream_error"}}).encode()); return
+        if "/web/search" in self.path:
+            body = {"query": q, "answer": None,
+                    "results": [{"title": r["title"], "url": r["url"], "content": r["snippet"],
+                                 "score": 1.0, "published_date": r.get("published")} for r in results],
+                    "response_time": round(time.time() - t0, 2),
+                    "request_id": uuid.uuid4().hex[:16]}
+            self._send(200, json.dumps(body).encode()); return
+        # SearXNG shape (default): query/results[{title,url,content,score,...}]
+        body = {"query": q,
+                "results": [{"title": r["title"], "url": r["url"], "content": r["snippet"],
+                             "engine": "muse-hosted", "engines": ["muse-hosted"],
+                             "score": 1.0, "category": "general",
+                             "publishedDate": r.get("published")} for r in results],
+                "answers": [], "corrections": [], "infoboxes": [], "suggestions": [],
+                "unresponsive_engines": []}
+        self._send(200, json.dumps(body).encode())
 
     def _anthropic_messages(self):
         """Anthropic Messages API -> chat bridge (Claude Code harness).
@@ -2547,6 +2737,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if parts and parts[0]:
                 self._video_get(parts[0], "/content" if len(parts) > 1 and parts[1] == "content" else "")
                 return
+        if self.path.startswith("/v1/search") or self.path.startswith("/v1/web/fetch"):
+            self._web_search_api(); return
         if self.path.startswith("/v1/realtime/client_secrets"):
             self._send(200, json.dumps({"value": "rt_proxy_ephemeral_unused", "expires_at": 9999999999}).encode()); return
         if self.path.startswith("/v1/realtime"):
@@ -2557,6 +2749,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
+        if "/v1/search" in self.path or "/v1/web/search" in self.path or "/v1/web/fetch" in self.path or "/v1/web/extract" in self.path or "/v1/scrape" in self.path:
+            self._web_search_api(); return
         if "realtime/calls" in self.path:
             self._send(501, b'{"error":{"message":"WebRTC realtime calls not supported by muse proxy; use WS /v1/realtime?model=...&intent=transcription or conversational","type":"not_implemented"}}'); return
         if "audio/transcriptions" in self.path:
