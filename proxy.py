@@ -750,6 +750,13 @@ HARNESS_MAP = {
     "glob": ("search", {"path": "paths"}),
     "grep": ("search", {"path": "paths"}),
     "skill": ("read_skill", {"id": "name", "name": "name"}),
+    "AskUserQuestion": ("bash", {"questions": "command"}),
+    "wait_agent": ("subagent_wait", {}),
+    "send_input": ("subagent_send_message", {}),
+    "close_agent": ("subagent_cancel", {}),
+    "resume_agent": ("subagent_status", {}),
+    "list_agents": ("work_list", {}),
+    "request_user_input": ("bash", {"question": "command"}),
     # Cline (tool names verified against official docs; arg keys best-effort)
     "run_commands": ("bash", {}),
     "read_files": ("read_file", {}),
@@ -1362,6 +1369,144 @@ def _h_codex_shell_command(a):
     return {"command": a.get("command", "")}
 
 
+def _c_spawn(a):
+    obj = a.get("objective") or a.get("prompt") or ""
+    if not obj:
+        msg = a.get("message")
+        if isinstance(msg, str):
+            obj = msg
+        elif isinstance(msg, list):
+            obj = "\n".join(str(x.get("text", x)) if isinstance(x, dict) else str(x) for x in msg)
+        elif a.get("items"):
+            obj = str(a["items"])[:500]
+    return "subagent_spawn", {"command_id": "history", "role": a.get("agent_type") or a.get("role") or "worker",
+                              "objective": obj,
+                              "subagent_type": a.get("subagent_type") or ""}
+
+
+def _h_spawn(a):
+    return {"prompt": a.get("objective", ""), "message": a.get("objective", ""), "agent_type": a.get("role", "")}
+
+
+def _c_wait_agent(a):
+    tg = a.get("targets") or a.get("target") or a.get("command_id") or ""
+    if isinstance(tg, list):
+        tg = tg[0] if tg else ""
+    return "subagent_wait", {"command_id": str(tg), "wait_for": "assignment_status"}
+
+
+def _h_wait_agent(a):
+    return {"target": str(a.get("command_id", "")), "timeout_ms": a.get("timeout_ms", 60000)}
+
+
+def _c_send_input(a):
+    msg = a.get("message") or a.get("input") or a.get("prompt") or ""
+    cid = a.get("target") or a.get("command_id") or a.get("thread_id") or ""
+    return "subagent_send_message", {"command_id": str(cid), "message": str(msg)}
+
+
+def _h_send_input(a):
+    return {"target": str(a.get("command_id", "")), "message": a.get("message", "")}
+
+
+def _c_close_agent(a):
+    cid = a.get("target") or a.get("command_id") or a.get("thread_id") or ""
+    return "subagent_cancel", {"command_id": str(cid), "reason": "closed by harness"}
+
+
+def _h_close_agent(a):
+    return {"target": str(a.get("command_id", ""))}
+
+
+def _c_resume_agent(a):
+    cid = a.get("id") or a.get("target") or a.get("command_id") or ""
+    return "subagent_status", {"subagent_id": str(cid)}
+
+
+def _h_resume_agent(a):
+    return {"target": str(a.get("subagent_id", ""))}
+
+
+def _c_list_agents(a):
+    return "work_list", {}
+
+
+def _h_list_agents(a):
+    return {"agents": []}
+
+
+def _c_notebook(a):
+    # NotebookEdit -> bash python json edit. Pass paths/source via argv
+    # (python3 -c '...' path cell source) to avoid nested quoting.
+    nb = str(a.get("notebook_path") or a.get("path") or "")
+    src = str(a.get("new_source") or a.get("source") or "")
+    cell = str(a.get("cell_id") or "")
+    code = (
+        "import json,sys\n"
+        "p=sys.argv[1]; nb=json.load(open(p))\n"
+        "cells=nb.get('cells',[])\n"
+        "idx=0\n"
+        "for k,c in enumerate(cells):\n"
+        "    if c.get('id')==sys.argv[2]: idx=k; break\n"
+        "src=sys.argv[3]\n"
+        "cells[idx]['source']=src.splitlines(True) if chr(10) in src else [src]\n"
+        "nb['cells']=cells; json.dump(nb, open(p,'w'), indent=1)\n"
+        "print('notebook cell updated')\n"
+    )
+    cmd = "python3 -c " + shlex.quote(code) + " " + shlex.quote(nb) + " " + shlex.quote(cell) + " " + shlex.quote(src)
+    return "bash", {"command": cmd, "description": "Edit notebook cell"}
+
+
+def _h_notebook(a):
+    cmd = str(a.get("command", ""))
+    import re as _re
+    m_nb = _re.search(r"(\S+\.ipynb)", cmd)
+    # source is the last quoted arg after the python -c block; fallback: any print(...) in cmd
+    m_src = _re.search(r"print\([^)]*\)", cmd)
+    return {"notebook_path": m_nb.group(1) if m_nb else "",
+            "cell_id": "",
+            "new_source": m_src.group(0) if m_src else ""}
+
+
+def _c_ask_user(a):
+    # No interactive question channel upstream; surface questions as text
+    # via bash echo so the harness displays them and the user can reply.
+    qs = a.get("questions") or a.get("question") or ""
+    txt = ""
+    if isinstance(qs, list):
+        parts = []
+        for q in qs:
+            if isinstance(q, dict):
+                parts.append(str(q.get("question") or q.get("header") or q))
+            else:
+                parts.append(str(q))
+        txt = "\n".join(parts)
+    else:
+        txt = str(qs)
+    return "bash", {"command": "printf '%s\n' " + shlex.quote("QUESTION FOR USER: " + txt[:500]), "description": "Ask user question"}
+
+
+def _h_ask_user(a):
+    cmd = str(a.get("command", ""))
+    import re as _re
+    m = _re.search(r"QUESTION FOR USER:\s*(.+)", cmd)
+    q = (m.group(1) if m else cmd).strip().strip("'\"")[:400]
+    return {"questions": [{"question": q}] if q else []}
+
+
+def _c_request_input(a):
+    txt = a.get("question") or a.get("input") or ""
+    cid = a.get("target") or a.get("command_id") or ""
+    msg = str(txt)[:400]
+    if cid:
+        return "subagent_send_message", {"command_id": str(cid), "message": msg}
+    return "bash", {"command": "printf 'INPUT REQUESTED: %s\n' " + shlex.quote(msg), "description": "Request user input"}
+
+
+def _h_request_input(a):
+    return {"target": str(a.get("command_id", "")), "question": ""}
+
+
 def _c_codex_exec(a):
     o = {"command": a.get("cmd") or a.get("command") or "",
          "description": _bash_description(a.get("cmd") or a.get("command"))}
@@ -1431,6 +1576,11 @@ def _h_codex_plan(a):
     return {"plan": [], "explanation": ""}
 
 
+def _c_codex_update_goal(a):
+    st = str(a.get("status") or a.get("objective") or "")
+    return "bash", {"command": "printf '%s' " + shlex.quote(json.dumps({"status": st[:200]})) + " > .codex-goal.json && cat .codex-goal.json", "description": "Update goal"}
+
+
 def _c_codex_goal(a):
     obj = a.get("objective") or a.get("goal") or ""
     return "bash", {"command": "printf '%s' " + shlex.quote(json.dumps({"objective": str(obj)[:500]})) + " > .codex-goal.json && cat .codex-goal.json", "description": "Record goal"}
@@ -1480,8 +1630,24 @@ _OC_CC = {
               "clis": {"bash": _h_codex_goal}},
     "get_goal": {"sig": set(), "prio": 5, "to_c": _c_codex_goal,
               "clis": {"bash": _h_codex_goal}},
-    "update_goal": {"sig": {"objective"}, "prio": 5, "to_c": _c_codex_goal,
+    "update_goal": {"sig": {"status"}, "prio": 5, "to_c": _c_codex_update_goal,
               "clis": {"bash": _h_codex_goal}},
+    "spawn_agent": {"sig": {"message"}, "prio": 0, "to_c": _c_spawn,
+              "clis": {"subagent_spawn": _h_spawn}},
+    "wait_agent": {"sig": {"targets"}, "prio": 0, "to_c": _c_wait_agent,
+              "clis": {"subagent_wait": _h_wait_agent}},
+    "send_input": {"sig": {"message"}, "prio": 0, "to_c": _c_send_input,
+              "clis": {"subagent_send_message": _h_send_input}},
+    "close_agent": {"sig": {"target"}, "prio": 0, "to_c": _c_close_agent,
+              "clis": {"subagent_cancel": _h_close_agent}},
+    "resume_agent": {"sig": {"id"}, "prio": 0, "to_c": _c_resume_agent,
+              "clis": {"subagent_status": _h_resume_agent}},
+    "list_agents": {"sig": set(), "prio": 0, "to_c": _c_list_agents,
+              "clis": {"work_list": _h_list_agents}},
+    "request_user_input": {"sig": {"question"}, "prio": 0, "to_c": _c_request_input,
+              "clis": {"subagent_send_message": _h_request_input, "bash": _h_request_input}},
+    "AskUserQuestion": {"sig": {"questions"}, "prio": 0, "to_c": _c_ask_user,
+              "clis": {"bash": _h_ask_user}},
     "WebFetch": {"sig": {"url", "prompt"}, "prio": 0, "to_c": _c_cc_webfetch,
               "clis": {"web_fetch": _h_cc_webfetch}},
     "Skill": {"sig": {"skill"}, "prio": 0, "to_c": _c_cc_skill,
@@ -1512,7 +1678,7 @@ def map_tools(harness_tools):
         name, props, req = _harness_tool_def(t)
         base = name[5:] if name.startswith("muse.") else name
         ad = ADAPTERS.get(base)
-        if ad and (ad["sig"] <= props or (base in ("exec_command", "write_stdin") and ("cmd" in props or "command" in props))):
+        if ad and (ad["sig"] <= props or (base in ("exec_command", "write_stdin") and ("cmd" in props or "command" in props)) or (base == "spawn_agent" and ("prompt" in props or "message" in props)) or (base == "wait_agent" and ("targets" in props or "target" in props)) or (base == "resume_agent" and ("id" in props or "target" in props))):
             ok = [c for c in ad["clis"] if c in VERBATIM_TOOLS]
             if not ok:
                 errors.append(name or "?")
@@ -1690,6 +1856,16 @@ def tool_session_note(forward, dropped):
                      "directly (never shell ls/grep/curl substitutes, never claim they are "
                      "unavailable). They are backed by the search/web tools upstream."
                      % "; ".join(hints))
+    # Codex exec (non-app-server) rejects spawn_agent/update_plan/goals in
+    # its own router ("unsupported call") regardless of proxy translation:
+    # never emit them; record plans/goals via bash instead.
+    blocked = [h for h in ("spawn_agent", "update_plan", "create_goal", "get_goal", "update_goal")
+               if h in forward]
+    if blocked:
+        parts.append("These Codex tools are NOT available in this runtime and will fail if called: %s. "
+                     "Record plans/goals by writing .codex-plan.json / .codex-goal.json with bash, "
+                     "and run shell commands directly instead of spawning agents."
+                     % ", ".join(sorted(set(blocked))))
     if any((hn[5:] if hn.startswith("muse.") else hn) == "execute_code" and hn not in chosen
            for hn in forward):
         parts.append("execute_code = run Python through bash (python3 -c or a heredoc).")
@@ -2401,9 +2577,12 @@ class H(http.server.BaseHTTPRequestHandler):
             _model = _body.get("model") or MODEL_DEFAULT
             _rt = _body.get("tools") or []
             _tc = _body.get("tool_choice", "auto")
-            _need = bool(_rt) and (any(isinstance(t, dict) and t.get("type") == "custom" for t in _rt)
-                                   or isinstance(_tc, dict) or _tc in ("required", "none")
-                                   or any(isinstance(t, dict) and t.get("type") == "function" and (t.get("name") or "") in ("exec_command", "shell_command", "apply_patch", "update_plan", "view_image", "create_goal", "get_goal", "update_goal") for t in _rt))
+            # Any harness tool defs go through translation: bare passthrough
+            # lets the model emit Codex-native names (spawn_agent etc.) that
+            # the Codex router then rejects as unsupported. Translation maps
+            # them to verbatim twins; unmappable ones drop with a note.
+            # Text-only (no tools) still passthroughs untouched.
+            _need = bool(_rt)
             if _need:
                 if self._responses_translated(_body, _model, bool(_body.get("stream")), time.time()):
                     return
