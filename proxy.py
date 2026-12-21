@@ -2251,6 +2251,71 @@ def _search_model(req):
     return m
 
 
+
+# --- Local Piper TTS (no upstream TTS surface exists) ---------------------
+def _piper_synth(text, voice=""):
+    """Synthesize WAV bytes via local piper-tts. Returns (wav_bytes, err)."""
+    import shutil as _sh
+    exe = os.environ.get("SUB_PROXY_PIPER") or _sh.which("piper") or "piper"
+    voice_model = os.environ.get("SUB_PROXY_TTS_VOICE", "").strip()
+    # Voice hint -> piper voice id: alloy/nova/shimmer/... map to en_US-lessac
+    # (default male-ish) or amy (female); explicit piper ids pass through.
+    hint = str(voice or "").lower()
+    if not voice_model:
+        voice_model = "en_US-lessac-medium"
+    if hint in ("alloy", "onyx"):
+        voice_model = "en_US-lessac-medium"
+    elif hint in ("nova", "shimmer", "fable"):
+        voice_model = "en_US-amy-medium"
+    elif hint.startswith("en_"):
+        voice_model = hint
+    if not exe:
+        return None, "piper binary not found (pip install piper-tts)"
+    try:
+        import tempfile as _tf
+        cache = os.path.join(CONF_DIR, "piper-voices")
+        os.makedirs(cache, exist_ok=True)
+        onnx = os.path.join(cache, voice_model + ".onnx")
+        if not os.path.exists(onnx):
+            import urllib.request as _u2
+            # piper voices repo layout: en/en_US/<voice>/<voice>.onnx(.json)
+            # HF layout: en/<locale>/<name>/<quality>/<voice>.onnx
+            # voice_model = en_US-lessac-medium -> en/en_US/lessac/medium/...
+            bits = voice_model.split("-")
+            locale = bits[0] if bits else "en_US"
+            name = bits[1] if len(bits) > 1 else "lessac"
+            quality = bits[2] if len(bits) > 2 else "medium"
+            lang = locale.split("_")[0]
+            base = "https://huggingface.co/rhasspy/piper-voices/resolve/main/%s/%s/%s/%s/%s" % (lang, locale, name, quality, voice_model)
+            for ext in (".onnx", ".onnx.json"):
+                dst = onnx + (".json" if ext.endswith(".json") else "")
+                _u2.urlretrieve(base + ext, dst)
+        proc = subprocess.run([exe, "--model", onnx, "--output_file", "-"],
+                              input=text.encode(), capture_output=True, timeout=120)
+        if proc.returncode != 0:
+            return None, proc.stderr.decode(errors="replace")[:300]
+        if not proc.stdout:
+            return None, "piper produced no audio"
+        return proc.stdout, None
+    except Exception as e:
+        return None, str(e)[:300]
+
+
+def _ffmpeg_convert(wav_bytes, fmt):
+    args = {"mp3": ["-codec:a", "libmp3lame", "-q:a", "2"],
+            "opus": ["-codec:a", "libopus", "-b:a", "64k"],
+            "aac": ["-codec:a", "aac", "-b:a", "128k"],
+            "flac": ["-codec:a", "flac"]}.get(fmt)
+    if not args:
+        return None
+    try:
+        p = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", "pipe:0"] + args + ["-f", fmt, "pipe:1"],
+                           input=wav_bytes, capture_output=True, timeout=60)
+        return p.stdout if p.returncode == 0 and p.stdout else None
+    except Exception:
+        return None
+
+
 class H(http.server.BaseHTTPRequestHandler):
     def handle_expect_100(self):
         self.send_response_only(100); self.end_headers(); return True
@@ -3539,13 +3604,57 @@ class H(http.server.BaseHTTPRequestHandler):
         self._send(200, json.dumps({"text": text}).encode())
 
     def _speech(self):
-        """OpenAI POST /v1/audio/speech. Upstream LLM models have no TTS REST
-        surface (probed 2026-12-19); returns honest 501 naming piper/espeak."""
+        """OpenAI POST /v1/audio/speech. No upstream TTS (probed 2026-12-21:
+        /audio/speech + hosted speech/tts tools all 404/400). Local Piper TTS
+        (SUB_PROXY_TTS=1, piper-tts + voice model) synthesized on-box;
+        formats wav/mp3/opus/aac/flac via ffmpeg. Honest 501 otherwise.
+        Voice names map to Piper voice ids; unknown voices fall back to the
+        configured default voice (SUB_PROXY_TTS_VOICE)."""
+        t0 = time.time()
         try: length = int(self.headers.get("Content-Length", 0) or 0)
         except ValueError: length = 0
-        try: self.rfile.read(length) if length else b""
-        except Exception: pass
-        self._send(501, b'{"error":{"message":"TTS not available upstream for muse models (no REST TTS surface probed); install piper/espeak locally for /v1/audio/speech","type":"not_implemented"}}')
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            self._send(400, b'{"error":{"message":"invalid json","type":"invalid_request_error"}}'); return
+        text = str(body.get("input") or "")[:4096]
+        if not text.strip():
+            self._send(400, b'{"error":{"message":"missing input","type":"invalid_request_error"}}'); return
+        fmt = str(body.get("response_format") or "mp3").lower()
+        if fmt not in ("mp3", "wav", "opus", "aac", "flac"):
+            fmt = "mp3"
+        log_ledger({"endpoint": "audio/speech", "http": 501, "secs": round(time.time() - t0, 1),
+                    "chars": len(text), "tts_format": fmt, "error": "tts disabled (set SUB_PROXY_TTS=1 + install piper-tts)"})
+        if os.environ.get("SUB_PROXY_TTS") != "1":
+            self._send(501, b'{"error":{"message":"TTS disabled: set SUB_PROXY_TTS=1 and install piper-tts with a voice model (see SUB_PROXY_TTS_VOICE)","type":"not_implemented"}}'); return
+        wav, err = _piper_synth(text, body.get("voice") or "")
+        if wav is None:
+            log_ledger({"endpoint": "audio/speech", "http": 502, "secs": round(time.time() - t0, 1),
+                        "chars": len(text), "tts_format": fmt, "error": str(err)[:200]})
+            self._send(502, json.dumps({"error": {"message": "TTS failed: %s" % str(err)[:300], "type": "server_error"}}).encode()); return
+        out = wav
+        if fmt != "wav":
+            conv = _ffmpeg_convert(wav, fmt)
+            if conv is not None:
+                out = conv
+            else:
+                fmt = "wav"
+        ctype = {"mp3": "audio/mpeg", "wav": "audio/wav", "opus": "audio/opus",
+                 "aac": "audio/aac", "flac": "audio/flac"}.get(fmt, "audio/wav")
+        dur = 0.0
+        try:
+            _o = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                 "-of", "csv=p=0", "/dev/stdin"], input=out,
+                                capture_output=True, timeout=20)
+            dur = float(_o.stdout.decode().strip() or 0)
+        except Exception:
+            dur = round(len(out) / 32000.0, 2)
+        log_ledger({"endpoint": "audio/speech", "model": body.get("model") or "piper",
+                    "http": 200, "secs": round(time.time() - t0, 1), "chars": len(text),
+                    "tts_format": fmt, "audio_secs": dur, "audio_bytes": len(out)})
+        self._send(200, out, ctype=ctype)
 
     def _images(self):
         """OpenAI-style image generation, sub-backed.
