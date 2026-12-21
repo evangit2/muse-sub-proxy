@@ -1111,6 +1111,94 @@
     "type": "object"
    },
    "strict": false
+  },
+  {
+   "type": "function",
+   "name": "nothing_to_do",
+   "description": "End this run without sending the user a message. Call it on its own, with no other tool call in the same reply, when a notification woke you \u2014 an overdue notice, a Monitor event, a finished subagent result, or a host delivery such as a task notification, a child settlement or a scheduled fire \u2014 you have checked what it asked about, and there is nothing to act on and nothing new to report. Don't call it when a person is waiting for a reply; answer them instead.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+   },
+   "strict": false
+  },
+  {
+   "type": "function",
+   "name": "asset_generation",
+   "description": "Use this first for any request to create, improve, redo or make a better 3D model (GLB, FBX or USDZ) of a named object or character (in a game, only one that never moves), including when a rough procedural model already exists in the workspace; with only a text description, make an image with this session's image tool first. In a game, never use it for anything that moves (characters, creatures, enemies, vehicles, moving or animated props, anything with parts that articulate): it returns one static mesh with no skeleton, so build those in code, one mesh per moving part; in a game, use it only for static models such as scenery, buildings and props that never move. It turns an image that this session's image tool made into a textured 3D model. Operations: generate (the default) creates one job from image_path and saves the finished files in a new folder under generated_models/; status reports a job's progress once; download saves a finished job's files. Variant pro (the default) gives the best quality; nano is faster. Format glb (the default), fbx or usdz. The result lists the absolute path of the primary asset and of its companion files: to use the model in another tool, such as a Blender skill, import the primary asset by that absolute path and keep its folder together. Only images made by this session's image tool are accepted, so make one first if needed. For the best mesh, that image is a clean 3D render of the subject alone, centred, in a three-quarter view on a plain background, with no clutter. If a call ends after the service accepted the job, the result names the job ID: use status or download with it instead of generating again.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "operation": {
+      "type": "string",
+      "enum": [
+       "generate",
+       "status",
+       "download"
+      ],
+      "description": "generate (default), status, or download. status and download take only job_id."
+     },
+     "image_path": {
+      "type": "string",
+      "description": "Path of an image this session's image tool made, absolute or relative to the workspace. Best: a 3D render of the subject centred, in a three-quarter view on a plain background."
+     },
+     "variant": {
+      "type": "string",
+      "enum": [
+       "pro",
+       "nano"
+      ],
+      "description": "pro (default, best quality) or nano (faster)."
+     },
+     "format": {
+      "type": "string",
+      "enum": [
+       "glb",
+       "fbx",
+       "usdz"
+      ],
+      "description": "glb (default), fbx or usdz."
+     },
+     "target_face_count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "description": "Target number of mesh faces. Send it only when the user gives a number or asks for low-poly (use 2,000\u20135,000); otherwise leave it out and the service chooses."
+     },
+     "job_id": {
+      "type": "string",
+      "description": "The job ID a generate call returned."
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "name": "image_generation",
+   "description": "Generate a new image from a text prompt, or edit or compose local images when image_paths are provided. Results are saved under generated_images/ and returned to the model as images.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "prompt": {
+      "type": "string",
+      "description": "Describe the image to generate, or the requested edit/composition when image_paths are supplied."
+     },
+     "image_paths": {
+      "type": "array",
+      "description": "Optional ordered local image paths. Omit or pass [] to generate; pass one or more paths to edit or compose.",
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 10
+     }
+    },
+    "required": [
+     "prompt"
+    ]
+   }
   }
  ]
 }

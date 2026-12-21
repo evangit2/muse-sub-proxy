@@ -2796,6 +2796,17 @@ class H(http.server.BaseHTTPRequestHandler):
                 for m in names]}).encode()
             self._send(200, body)
             return
+        if self.path.startswith("/v1/3d/"):
+            _rest = self.path[len("/v1/3d/"):].split("?")[0].strip("/")
+            _parts = _rest.split("/")
+            if _parts and _parts[0]:
+                _suf = ""
+                if len(_parts) >= 4 and _parts[1] == "artifacts" and _parts[3] == "content":
+                    _suf = "/artifacts/" + _parts[2] + "/content"
+                elif len(_parts) >= 2:
+                    _suf = "/" + "/".join(_parts[1:])
+                self._video_get(_parts[0], _suf, upstream_prefix="/3d")
+                return
         if self.path.startswith("/v1/videos/"):
             rest = self.path[len("/v1/videos/"):].split("?")[0].strip("/")
             parts = rest.split("/")
@@ -2822,6 +2833,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self._transcriptions(); return
         if "audio/speech" in self.path:
             self._speech(); return
+        if "/3d/generation" in self.path or "/3d/generations" in self.path:
+            self._passthrough("/3d/generation", "3d/generation"); return
         if "images/generations" in self.path:
             self._images()
             return
@@ -3458,7 +3471,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 u = j.get("usage") or {}
                 extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1),
                          "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
-                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images")}
+                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images"),
+                         "result_objects": len((j.get("result") or {}).get("objects") or []) if isinstance(j.get("result"), dict) else 0}
         except Exception: pass
         log_ledger({"endpoint": endpoint, "model": model, "http": st, "secs": round(time.time()-t0,1), **extra})
         ct = hdrs.get("Content-Type", "application/json")
@@ -3514,7 +3528,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 u = j.get("usage") or {}
                 extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1),
                          "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
-                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images")}
+                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images"),
+                         "result_objects": len((j.get("result") or {}).get("objects") or []) if isinstance(j.get("result"), dict) else 0}
         except Exception: pass
         log_ledger({"endpoint": endpoint, "model": model, "http": st, "secs": round(time.time()-t0,1), **extra})
         ct = hdrs.get("Content-Type", "application/json")
@@ -3530,10 +3545,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self._passthrough("/videos", "videos"); return
         self._send(405, b'{"error":"use POST /v1/videos"}')
 
-    def _video_get(self, vid, suffix=""):
+    def _video_get(self, vid, suffix="", upstream_prefix="/videos"):
         t0 = time.time()
         def _call():
-            req = _authed_request(UPSTREAM + "/videos/" + vid + suffix)
+            req = _authed_request(UPSTREAM + upstream_prefix + "/" + vid + suffix)
             return urllib.request.urlopen(req, timeout=600)
         try:
             r = _call()
@@ -3556,7 +3571,7 @@ class H(http.server.BaseHTTPRequestHandler):
             chunk = r.read(65536)
             if not chunk: break
             self.wfile.write(chunk)
-        log_ledger({"endpoint": "videos"+suffix, "model": "muse-video-2.0", "http": r.status, "secs": round(time.time()-t0,1), "video_id": vid})
+        log_ledger({"endpoint": (upstream_prefix.lstrip("/") + suffix), "model": "muse-video-2.0" if upstream_prefix == "/videos" else "", "http": r.status, "secs": round(time.time()-t0,1), "video_id": vid})
 
 
     def _transcriptions(self):
