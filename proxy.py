@@ -756,6 +756,7 @@ HARNESS_MAP = {
     "close_agent": ("subagent_cancel", {}),
     "resume_agent": ("subagent_status", {}),
     "list_agents": ("work_list", {}),
+    "update_plan": ("bash", {"plan": "command"}),
     "request_user_input": ("bash", {"question": "command"}),
     # Cline (tool names verified against official docs; arg keys best-effort)
     "run_commands": ("bash", {}),
@@ -1460,12 +1461,21 @@ def _c_notebook(a):
 def _h_notebook(a):
     cmd = str(a.get("command", ""))
     import re as _re
-    m_nb = _re.search(r"(\S+\.ipynb)", cmd)
-    # source is the last quoted arg after the python -c block; fallback: any print(...) in cmd
-    m_src = _re.search(r"print\([^)]*\)", cmd)
+    m_nb = _re.search(r"([\w./-]+\.ipynb)", cmd)
+    # The emitted command ends with ... <cell> <source>; source is the last
+    # whitespace-delimited token that looks like code (contains '(' or '=').
+    tail = cmd.rsplit(" ", 2)
+    src = ""
+    for tok in reversed(tail):
+        tok = tok.strip().strip("'\"")
+        if "(" in tok or "=" in tok:
+            src = tok; break
+    if not src:
+        m_src = _re.search(r"print\('[^']*'\)", cmd)
+        src = m_src.group(0) if m_src else ""
     return {"notebook_path": m_nb.group(1) if m_nb else "",
             "cell_id": "",
-            "new_source": m_src.group(0) if m_src else ""}
+            "new_source": src}
 
 
 def _c_ask_user(a):
@@ -1496,6 +1506,9 @@ def _h_ask_user(a):
 
 def _c_request_input(a):
     txt = a.get("question") or a.get("input") or ""
+    if not txt and a.get("questions"):
+        qs = a["questions"] if isinstance(a["questions"], list) else [a["questions"]]
+        txt = "\n".join(str(q.get("question", q)) if isinstance(q, dict) else str(q) for q in qs)
     cid = a.get("target") or a.get("command_id") or ""
     msg = str(txt)[:400]
     if cid:
@@ -1677,8 +1690,12 @@ def map_tools(harness_tools):
     for order, t in enumerate(harness_tools or []):
         name, props, req = _harness_tool_def(t)
         base = name[5:] if name.startswith("muse.") else name
+        # Codex namespaces: multi_agent_v1__spawn_agent -> spawn_agent adapter,
+        # goals__create_goal -> create_goal, message_user__request_user_input.
+        if "__" in base:
+            base = base.rsplit("__", 1)[-1]
         ad = ADAPTERS.get(base)
-        if ad and (ad["sig"] <= props or (base in ("exec_command", "write_stdin") and ("cmd" in props or "command" in props)) or (base == "spawn_agent" and ("prompt" in props or "message" in props)) or (base == "wait_agent" and ("targets" in props or "target" in props)) or (base == "resume_agent" and ("id" in props or "target" in props))):
+        if ad and (ad["sig"] <= props or (base in ("exec_command", "write_stdin") and ("cmd" in props or "command" in props)) or (base == "spawn_agent" and ("prompt" in props or "message" in props)) or (base == "wait_agent" and ("targets" in props or "target" in props)) or (base == "resume_agent" and ("id" in props or "target" in props)) or (base == "request_user_input" and ("questions" in props or "question" in props))):
             ok = [c for c in ad["clis"] if c in VERBATIM_TOOLS]
             if not ok:
                 errors.append(name or "?")
@@ -2958,10 +2975,16 @@ class H(http.server.BaseHTTPRequestHandler):
                     "name": t.get("name", ""), "description": t.get("description", ""),
                     "parameters": t.get("parameters") or {"type": "object", "properties": {}}}})
             elif t.get("type") == "namespace":
+                _ns = t.get("name") or ""
                 for sub in (t.get("tools") or []):
                     if isinstance(sub, dict) and sub.get("name"):
+                        # Preserve namespace qualification (Codex 0.177 sends
+                        # multi_agent_v1__spawn_agent etc.); map_tools keys on
+                        # the bare name, so forward the qualified name but
+                        # register the adapter under BOTH spellings.
                         chat_tools.append({"type": "function", "function": {
-                            "name": sub["name"], "description": sub.get("description", ""),
+                            "name": (_ns + "__" + sub["name"]) if _ns else sub["name"],
+                            "description": sub.get("description", ""),
                             "parameters": sub.get("parameters") or {"type": "object", "properties": {}}}})
         # apply_patch rides on bash: register a synthetic harness tool.
         has_patch = any((t.get("function") or {}).get("name") == "apply_patch" for t in chat_tools)
@@ -2975,6 +2998,19 @@ class H(http.server.BaseHTTPRequestHandler):
                                       "to_c": _c_apply_patch, "prio": 0, "order": 99,
                                       "alt": False, "props": {"patch"}, "req": ["patch"],
                                       "to_cli": {}, "to_harness": {}}
+        # Codex exec (originator codex_exec) has no router handler for
+        # spawn/update_plan/goals: emitting them loops "unsupported call"
+        # forever (verified 2026-12-21). Strip their verbatim twins from
+        # the offered namespace; the note below redirects to bash files.
+        _origin = (self.headers.get("originator") or "") if hasattr(self, "headers") else ""
+        if _origin.startswith("codex"):
+            _strip = {"subagent_spawn", "subagent_wait", "subagent_send_message", "subagent_cancel", "subagent_status"}
+            ns_tools[0]["tools"] = [t for t in ns_tools[0]["tools"] if t.get("name") not in _strip]
+            # update_plan/goals ride bash (already in namespace via exec_command);
+            # drop their harness entries so cli mapping never emits them.
+            for _hn in list(forward.keys()):
+                if _hn.rsplit("__", 1)[-1] in ("spawn_agent", "update_plan", "create_goal", "get_goal", "update_goal", "wait_agent", "send_input", "close_agent", "resume_agent"):
+                    del forward[_hn]
         if not ns_tools[0]["tools"]:
             return False
         _record_toolset(chat_tools, req, errors)
@@ -3030,8 +3066,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 ocs.append({"type": "custom_tool_call", "id": c.get("id", ""), "call_id": c.get("call_id", ""),
                             "name": "apply_patch", "input": str(hargs.get("patch", ""))})
             else:
+                # Codex exec router knows only bare names; strip ns qualifier.
+                _out_name = hn.rsplit("__", 1)[-1] if "__" in hn else hn
                 ocs.append({"type": "function_call", "id": c.get("id", ""), "call_id": c.get("call_id", ""),
-                            "name": hn, "arguments": json.dumps(hargs), "status": "completed"})
+                            "name": _out_name, "arguments": json.dumps(hargs), "status": "completed"})
         details_in = usage0.get("input_tokens_details", {}) or {}
         details_out = usage0.get("output_tokens_details", {}) or {}
         log_ledger({"endpoint": "responses", "model": model, "stream": stream, "http": status, "tools": True,
