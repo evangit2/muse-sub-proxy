@@ -1305,6 +1305,17 @@ def _h_cc_skill(a):
     return {"skill": n} if n else {}
 
 
+def _c_cc_webfetch(a):
+    return "web_fetch", {"url": a.get("url", "")}
+
+
+def _h_cc_webfetch(a):
+    # Always emit prompt (Claude Code requires it); upstream web_fetch only
+    # takes url, so carry the extraction instruction in prompt for the
+    # harness-side validation while the cli call stays url-only.
+    return {"url": a.get("url", ""), "prompt": a.get("prompt") or "Fetch this URL and return its main content."}
+
+
 def _c_cc_skill(a):
     return "read_skill", {"name": a.get("skill", "")}
 
@@ -1436,6 +1447,8 @@ _OC_CC = {
               "clis": {"write_todos": _h_codex_goal}},
     "update_goal": {"sig": {"objective"}, "prio": 0, "to_c": _c_codex_goal,
               "clis": {"write_todos": _h_codex_goal}},
+    "WebFetch": {"sig": {"url", "prompt"}, "prio": 0, "to_c": _c_cc_webfetch,
+              "clis": {"web_fetch": _h_cc_webfetch}},
     "Skill": {"sig": {"skill"}, "prio": 0, "to_c": _c_cc_skill,
               "clis": {"read_skill": _h_cc_skill}},
     "subagent": {"sig": {"agent", "prompt"}, "prio": 0, "to_c": _c_oc_subagent,
@@ -1629,12 +1642,19 @@ def tool_session_note(forward, dropped):
     if len(alts) > 1:
         hints = [h for h in hints if not h.endswith("= search")]
         hints.append("%s = search (find files by name: glob [\"**/NAME\"], pattern \"^\", "
-                     "mode \"regex\"; search file contents: pattern plus optional glob)"
+                     "mode \"regex\"; search file contents: pattern plus optional glob). "
+                     "These tools DO exist under those names — call them directly; "
+                     "never say Glob/Grep/WebFetch are unavailable when they are listed above."
                      % " / ".join(alts))
     if hints:
         parts.append("Tool names used in these instructions correspond to your "
                      "tools as follows: %s. When the instructions say to use the "
-                     "name on the left, call the tool on the right." % "; ".join(hints))
+                     "name on the left, call the tool on the right. "
+                     "IMPORTANT: Glob, Grep and WebFetch listed in your tools DO exist "
+                     "under exactly those names in this session — call Glob/Grep/WebFetch "
+                     "directly (never shell ls/grep/curl substitutes, never claim they are "
+                     "unavailable). They are backed by the search/web tools upstream."
+                     % "; ".join(hints))
     if any((hn[5:] if hn.startswith("muse.") else hn) == "execute_code" and hn not in chosen
            for hn in forward):
         parts.append("execute_code = run Python through bash (python3 -c or a heredoc).")
@@ -1978,13 +1998,16 @@ class H(http.server.BaseHTTPRequestHandler):
             if not isinstance(content, list):
                 chat_msgs.append({"role": role, "content": str(content)})
                 continue
-            texts, tcs, tres = [], [], []
+            texts, tcs, tres, thinks, meds = [], [], [], [], []
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
                 bt = blk.get("type")
                 if bt == "text":
                     texts.append(blk.get("text", ""))
+                elif bt == "thinking":
+                    # preserve reasoning as plain context for the next turn
+                    thinks.append(blk.get("thinking", "") or blk.get("text", ""))
                 elif bt == "tool_use":
                     tcs.append({"id": blk.get("id", ""), "type": "function",
                                 "function": {"name": blk.get("name", ""),
@@ -1997,15 +2020,21 @@ class H(http.server.BaseHTTPRequestHandler):
                 elif bt in ("image", "input_image"):
                     src = blk.get("source") or {}
                     if src.get("type") == "base64" and src.get("data"):
-                        texts.append("[image attached]")
-                    elif blk.get("image_url") or blk.get("url"):
-                        texts.append("[image attached]")
+                        mt = src.get("media_type") or "image/png"
+                        meds.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mt, src["data"])}})
+                    elif isinstance(blk.get("image_url"), dict) and blk["image_url"].get("url"):
+                        meds.append({"type": "image_url", "image_url": {"url": blk["image_url"]["url"]}})
+                    elif blk.get("url"):
+                        meds.append({"type": "image_url", "image_url": {"url": blk["url"]}})
             if tres:
                 chat_msgs.extend(tres)
+            if thinks:
+                chat_msgs.append({"role": "assistant", "content": "\n".join(thinks)})
             if tcs:
                 chat_msgs.append({"role": "assistant", "content": "\n".join(texts) or None, "tool_calls": tcs})
-            elif texts:
-                chat_msgs.append({"role": role, "content": "\n".join(texts)})
+            elif texts or meds:
+                _parts = ([{"type": "text", "text": "\n".join(texts)}] if texts else []) + meds
+                chat_msgs.append({"role": role, "content": _parts if meds else "\n".join(texts)})
             elif role == "assistant":
                 chat_msgs.append({"role": "assistant", "content": ""})
         stream = bool(req.get("stream"))
