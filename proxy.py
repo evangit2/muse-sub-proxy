@@ -3218,6 +3218,11 @@ class H(http.server.BaseHTTPRequestHandler):
         if not (has_custom or tc_bad or raw_tools):
             return False
         # Normalize tool defs to chat shape for map_tools.
+        # Hosted tools (web_search_preview/code_interpreter/image_generation)
+        # pass through verbatim alongside the mapped namespace: upstream
+        # executes them server-side and returns web_search_call /
+        # code_interpreter_call / image_generation_call items.
+        hosted_tools = []
         chat_tools = []
         for t in raw_tools:
             if not isinstance(t, dict):
@@ -3228,6 +3233,9 @@ class H(http.server.BaseHTTPRequestHandler):
                     chat_tools.append({"type": "function", "function": {
                         "name": "apply_patch", "description": (t.get("description") or "Apply a patch via the apply_patch shell command."),
                         "parameters": {"type": "object", "properties": {"patch": {"type": "string"}}, "required": ["patch"]}}})
+                continue
+            if t.get("type") in ("web_search_preview", "web_search", "code_interpreter", "image_generation"):
+                hosted_tools.append(t)
                 continue
             if t.get("type") == "function":
                 chat_tools.append({"type": "function", "function": {
@@ -3281,11 +3289,19 @@ class H(http.server.BaseHTTPRequestHandler):
             return True
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         effort = (reasoning.get("effort") or req.get("reasoning_effort") or "minimal")
+        _all_tools = list(ns_tools) + hosted_tools
+        # image_generation requires an image top-level model upstream;
+        # with an LLM model it 400s the whole request. Drop it there
+        # (images still work via /v1/images/*); keep with image models.
+        if not str(model).startswith("muse-image"):
+            _all_tools = [t for t in _all_tools if not (isinstance(t, dict) and t.get("type") == "image_generation")]
         payload = {"model": model, "input": items,
                    "max_output_tokens": req.get("max_output_tokens") or req.get("max_tokens") or MAX_TOKENS_DEFAULT,
-                   "store": False, "tools": ns_tools, "tool_choice": "auto",
+                   "store": False, "tools": _all_tools, "tool_choice": "auto",
                    "reasoning": {"effort": effort, "summary": reasoning.get("summary", "auto")},
-                   "include": ["reasoning.encrypted_content"],
+                   "include": (["reasoning.encrypted_content", "code_interpreter_call.outputs"]
+                               if any(t.get("type") == "code_interpreter" for t in hosted_tools)
+                               else ["reasoning.encrypted_content"]),
                    "prompt_cache_key": PROXY_CACHE_KEY}
         note = tool_session_note(forward, errors)
         if note:
@@ -3332,6 +3348,7 @@ class H(http.server.BaseHTTPRequestHandler):
         details_in = usage0.get("input_tokens_details", {}) or {}
         details_out = usage0.get("output_tokens_details", {}) or {}
         log_ledger({"endpoint": "responses", "model": model, "stream": stream, "http": status, "tools": True,
+                    "hosted_tools": [t.get("type") for t in hosted_tools],
                     "tool_calls": [o.get("name", "?") for o in ocs],
                     "secs": round(time.time() - t0, 1),
                     "input_tokens": usage0.get("input_tokens", 0) or 0,
@@ -3340,6 +3357,11 @@ class H(http.server.BaseHTTPRequestHandler):
                     "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_timing_fields(usage0.get("output_tokens", 0) or 0)})
         text = response_text(resp)
         out_items = []
+        # Hosted server-side items (web_search_call / code_interpreter_call /
+        # image_generation_call) pass through verbatim before harness calls.
+        for _it in ((resp.get("output") or []) if isinstance(resp, dict) else []):
+            if isinstance(_it, dict) and _it.get("type") in ("web_search_call", "code_interpreter_call", "image_generation_call"):
+                out_items.append(_it)
         if text.strip():
             out_items.append({"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant",
                               "status": "completed",
