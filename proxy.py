@@ -748,7 +748,7 @@ HARNESS_MAP = {
     "execute": ("bash", {"script": "command"}),
     "glob": ("search", {"path": "paths"}),
     "grep": ("search", {"path": "paths"}),
-    "skill": ("read_skill", {"id": "name"}),
+    "skill": ("read_skill", {"id": "name", "name": "name"}),
     # Cline (tool names verified against official docs; arg keys best-effort)
     "run_commands": ("bash", {}),
     "read_files": ("read_file", {}),
@@ -1292,11 +1292,11 @@ def _c_shell_ms(a):
 
 def _h_oc_skill(a):
     n = a.get("name") or a.get("id")
-    return {"id": n} if n else {}
+    return {"id": n, "name": n} if n else {}
 
 
 def _c_oc_skill(a):
-    return "read_skill", {"name": a.get("id", "")}
+    return "read_skill", {"name": a.get("id") or a.get("name") or ""}
 
 
 def _h_cc_skill(a):
@@ -1352,7 +1352,7 @@ _OC_CC = {
              "clis": {"search": _h_oc_grep}},
     "Grep": {"sig": {"pattern"}, "prio": 1, "alt": True, "to_c": _c_cc_grep,
              "clis": {"search": _h_cc_grep}},
-    "skill": {"sig": {"id"}, "prio": 0, "to_c": _c_oc_skill,
+    "skill": {"sig": {"id", "name"}, "prio": 0, "to_c": _c_oc_skill,
               "clis": {"read_skill": _h_oc_skill}},
     "Skill": {"sig": {"skill"}, "prio": 0, "to_c": _c_cc_skill,
               "clis": {"read_skill": _h_cc_skill}},
@@ -1475,6 +1475,21 @@ def cli_call_to_harness(cli_short, args, forward):
             out = fn(args)
             if out is None:
                 continue  # adapter declines (e.g. glob for a content search)
+            # Alias-fill: OpenCode skill declares {name,id} but the harness
+            # only needs one of them; the cli fn emits just one key, so copy
+            # the value across the alias pair before the props filter drops
+            # nothing but the harness then reads the empty sibling ("Unable
+            # to load skill " — both keys present, id empty). Only fills when
+            # the other key is absent/empty, never invents a value.
+            if hn == "skill" and isinstance(out, dict):
+                n = out.get("name") or out.get("id") or ""
+                if n:
+                    out.setdefault("name", n)
+                    out.setdefault("id", n)
+                    if not out.get("name"):
+                        out["name"] = n
+                    if not out.get("id"):
+                        out["id"] = n
             if props:
                 out = {k: v for k, v in out.items() if k in props}
             return hn, out
