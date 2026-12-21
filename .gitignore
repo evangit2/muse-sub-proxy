@@ -3,3 +3,5 @@ __pycache__/
 *.log
 COSTS.md
 costs-private/
+proxy.py.bak-*
+tools_patch/

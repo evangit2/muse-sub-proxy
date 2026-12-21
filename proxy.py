@@ -76,6 +76,9 @@ Update-survival design (survives `muse` CLI updates untouched):
     rotation/re-login without a proxy restart).
 """
 import json
+import math
+import shlex
+import re
 import os
 import subprocess
 import threading
@@ -722,28 +725,12 @@ HARNESS_MAP = {
     # Hermes Agent (tool names from its registry; arg keys best-effort,
     # passthrough by default so unknown keys survive to the CLI schema)
     "terminal": ("bash", {"command": "command"}),
-    "process_manage": ("bash_input", {}),
-    "execute_code": ("bash", {"command": "command"}),
     "read_file": ("read_file", {"path": "path"}),
     "write_file": ("write_file", {"path": "path"}),
     "patch": ("edit_file", {"path": "path", "old_string": "find", "new_string": "replace"}),
     "search_files": ("search", {"path": "paths"}),
     "web_search": ("web_search", {}),
     "web_extract": ("web_fetch", {}),
-    "vision_analyze": ("read_file", {"path": "path"}),
-    "image_generate": ("read_file", {"path": "path"}),
-    "skills_list": ("read_skill", {}),
-    "skill_view": ("read_skill", {"name": "name"}),
-    "skill_manage": ("read_skill", {}),
-    "session_search": ("search", {"path": "paths"}),
-    "todo_list": ("write_todos", {}),
-    "cronjob_manage": ("cron_list", {}),
-    "memory": ("read_memory", {}),
-    "text_to_speech": ("read_file", {"path": "path"}),
-    "clarify": ("read_file", {"path": "path"}),
-    "computer_use": ("bash", {"command": "command"}),
-    "delegate_task": ("subagent_spawn", {}),
-    "browser_exec": ("bash", {"command": "command"}),
     "webfetch": ("web_fetch", {}),
     "websearch": ("web_search", {}),
     # Claude Code (tool names + arg keys verified against official agent SDK docs)
@@ -761,7 +748,7 @@ HARNESS_MAP = {
     "execute": ("bash", {"script": "command"}),
     "glob": ("search", {"path": "paths"}),
     "grep": ("search", {"path": "paths"}),
-    "skill": ("read_skill", {}),
+    "skill": ("read_skill", {"id": "name"}),
     # Cline (tool names verified against official docs; arg keys best-effort)
     "run_commands": ("bash", {}),
     "read_files": ("read_file", {}),
@@ -786,17 +773,628 @@ def _harness_tool_def(t):
             set(req) if isinstance(req, list) else set())
 
 
+def _bash_description(cmd):
+    """3-8 word verb-first summary, as the CLI bash schema asks for."""
+    words = str(cmd or "").replace("\n", " ").split()
+    if not words:
+        return "Run shell command"
+    return ("Run " + " ".join(words[:5]))[:80]
+
+
+def _rx_escape(s):
+    """Escape regex metacharacters only (ripgrep rejects some needless escapes)."""
+    return "".join("\\" + ch if ch in ".^$*+?()[]{}|\\" else ch for ch in str(s))
+
+
+def _one(v):
+    if isinstance(v, list):
+        return v[0] if v else None
+    return v
+
+
+def _secs(ms):
+    try:
+        return max(1, int(math.ceil(float(ms) / 1000.0)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+# --- Hermes Agent adapters ----------------------------------------------
+# Exact per-tool translation, built from a live Hermes registry dump
+# (2026-12-20). For each harness tool: the CLI tools it answers
+# for (cli_args -> harness_args), a converter back to the CLI shape for
+# history replay, a priority (lower wins when several harness tools answer
+# for the same CLI tool, e.g. terminal beats execute_code for bash) and a
+# signature of props the harness must declare for the adapter to apply.
+# Missing required args are never filled with placeholders: the harness
+# reports the validation error to the model, which can correct itself.
+# (Placeholder fillers like code="true" made Hermes run no-ops in a loop.)
+
+def _h_terminal(a):
+    o = {}
+    if "command" in a:
+        o["command"] = a["command"]
+    if a.get("workdir"):
+        o["workdir"] = a["workdir"]
+    t = _secs(a.get("timeout_ms")) or _secs(a.get("yield_time_ms"))
+    if t:
+        o["timeout"] = t
+    return o
+
+
+def _c_terminal(a):
+    o = {"command": a.get("command", ""),
+         "description": _bash_description(a.get("command"))}
+    if a.get("workdir"):
+        o["workdir"] = a["workdir"]
+    if isinstance(a.get("timeout"), (int, float)) and not isinstance(a.get("timeout"), bool):
+        o["timeout_ms"] = int(a["timeout"] * 1000)
+    return "bash", o
+
+
+def _h_execute_code(a):
+    # Only reached when the harness offers execute_code but no terminal.
+    if "command" not in a:
+        return {}
+    code = ("import subprocess\n"
+            "r = subprocess.run(%r, shell=True, executable='/bin/bash', "
+            "capture_output=True, text=True)\n"
+            "print(r.stdout + r.stderr, end='')\n"
+            "print('[exit %%d]' %% r.returncode)\n" % a["command"])
+    return {"code": code}
+
+
+def _c_execute_code(a):
+    return "bash", {"command": "python3 - <<'PYEOF'\n%s\nPYEOF" % a.get("code", ""),
+                    "description": "Run Python code"}
+
+
+def _h_read_file(a):
+    return {k: a[k] for k in ("path", "offset", "limit") if k in a}
+
+
+def _c_read_file(a):
+    return "read_file", {k: a[k] for k in ("path", "offset", "limit") if k in a}
+
+
+def _h_write_file(a):
+    return {k: a[k] for k in ("path", "content") if k in a}
+
+
+def _c_write_file(a):
+    return "write_file", {k: a[k] for k in ("path", "content") if k in a}
+
+
+def _h_patch(a):
+    o = {}
+    if "path" in a:
+        o["path"] = a["path"]
+    if "find" in a:
+        o["old_string"] = a["find"]
+    if "replace" in a:
+        o["new_string"] = a["replace"]
+    return o
+
+
+def _c_patch(a):
+    o = {}
+    if "path" in a:
+        o["path"] = a["path"]
+    if "old_string" in a:
+        o["find"] = a["old_string"]
+    if "new_string" in a:
+        o["replace"] = a["new_string"]
+    return "edit_file", o
+
+
+def _h_search_files(a):
+    o = {}
+    pat = a.get("pattern")
+    g = _one(a.get("glob"))
+    if isinstance(g, str) and g.startswith("!"):
+        g = None
+    p = _one(a.get("paths"))
+    if g and (pat is None or str(pat).strip() in ("", "^", ".*", ".", "*", ".+")):
+        # CLI idiom for "find files by name" -> Hermes file search
+        o["target"] = "files"
+        o["pattern"] = g[3:] if g.startswith("**/") else g
+    else:
+        if pat is not None:
+            o["pattern"] = pat if a.get("mode") == "regex" else _rx_escape(pat)
+        if g:
+            o["file_glob"] = g
+        if a.get("output_mode") == "files_with_matches":
+            o["output_mode"] = "files_only"
+        ctx = max(_int(a.get("context_after")), _int(a.get("context_before")))
+        if ctx:
+            o["context"] = ctx
+    if p:
+        o["path"] = p
+    if _int(a.get("max_matches")):
+        o["limit"] = _int(a["max_matches"])
+    return o
+
+
+def _c_search_files(a):
+    o = {}
+    if a.get("target") == "files":
+        o.update({"pattern": "^", "mode": "regex",
+                  "glob": ["**/" + str(a.get("pattern", "*"))],
+                  "output_mode": "files_with_matches"})
+    else:
+        if "pattern" in a:
+            o["pattern"] = a["pattern"]
+            o["mode"] = "regex"
+        if a.get("file_glob"):
+            o["glob"] = [a["file_glob"]]
+        if a.get("output_mode") == "files_only":
+            o["output_mode"] = "files_with_matches"
+        if _int(a.get("context")):
+            o["context_after"] = o["context_before"] = _int(a["context"])
+    if a.get("path"):
+        o["paths"] = [a["path"]]
+    if _int(a.get("limit")):
+        o["max_matches"] = _int(a["limit"])
+    return "search", o
+
+
+def _h_web_search(a):
+    return {"query": a["query"]} if "query" in a else {}
+
+
+def _c_web_search(a):
+    return "web_search", {"query": a.get("query", "")}
+
+
+def _h_web_extract(a):
+    if "url" in a:
+        return {"urls": [a["url"]]}
+    if "urls" in a:
+        return {"urls": a["urls"] if isinstance(a["urls"], list) else [a["urls"]]}
+    return {}
+
+
+def _c_web_extract(a):
+    return "web_fetch", {"url": _one(a.get("urls")) or a.get("url", "")}
+
+
+def _mem_target(a):
+    p = str(a.get("path") or "").lower()
+    return "user" if (a.get("type") == "user" or "user" in p) else "memory"
+
+
+def _h_memory_add(a):
+    o = {"target": _mem_target(a)}
+    if "content" in a:
+        o["operations"] = [{"action": "add", "content": a["content"]}]
+    return o
+
+
+def _h_memory_edit(a):
+    o = {"target": _mem_target(a)}
+    if "old_str" in a:
+        if a.get("new_str"):
+            o["operations"] = [{"action": "patch", "old_text": a["old_str"],
+                                "content": a["new_str"]}]
+        else:
+            o["operations"] = [{"action": "remove", "old_text": a["old_str"]}]
+    return o
+
+
+def _c_memory(a):
+    path = "USER.md" if a.get("target") == "user" else "MEMORY.md"
+    ops = [o for o in (a.get("operations") or []) if isinstance(o, dict)] \
+        if isinstance(a.get("operations"), list) else []
+    adds = [str(o.get("content", "")) for o in ops if o.get("action") == "add"]
+    if adds or not ops:
+        return "add_memory", {"path": path, "content": "\n".join(adds)}
+    op = ops[0]
+    return "edit_memory", {"path": path, "old_str": op.get("old_text", ""),
+                           "new_str": op.get("content", "") if op.get("action") == "patch" else ""}
+
+
+def _h_todo(a):
+    todos = a.get("todos")
+    if not isinstance(todos, list):
+        return {}
+    out = []
+    for i, t in enumerate(todos):
+        if isinstance(t, dict):
+            out.append({"id": str(t.get("id") or i + 1),
+                        "content": t.get("text") or t.get("content") or "",
+                        "status": t.get("status") or "pending"})
+    return {"todos": out}
+
+
+def _c_todo(a):
+    todos = a.get("todos") if isinstance(a.get("todos"), list) else []
+    return "write_todos", {"todos": [{"text": t.get("content", ""),
+                                      "status": t.get("status", "pending")}
+                                     for t in todos if isinstance(t, dict)]}
+
+
+def _h_skill_view(a):
+    return {"name": a["name"]} if "name" in a else {}
+
+
+def _c_skill_view(a):
+    return "read_skill", {"name": a.get("name", "")}
+
+
+def _h_delegate(a):
+    if "objective" not in a:
+        return {}
+    task = {"goal": a["objective"]}
+    if a.get("role"):
+        task["context"] = "Role: %s" % a["role"]
+    return {"tasks": [task]}
+
+
+def _c_delegate(a):
+    tasks = a.get("tasks") if isinstance(a.get("tasks"), list) else []
+    t = tasks[0] if tasks and isinstance(tasks[0], dict) else {}
+    return "subagent_spawn", {"command_id": "history", "role": "worker",
+                              "objective": t.get("goal") or a.get("message", "")}
+
+
+ADAPTERS = {
+    "terminal": {"sig": {"command"}, "prio": 0, "to_c": _c_terminal,
+                 "clis": {"bash": _h_terminal}},
+    "execute_code": {"sig": {"code"}, "prio": 9, "to_c": _c_execute_code,
+                     "clis": {"bash": _h_execute_code}},
+    "read_file": {"sig": {"path"}, "prio": 0, "to_c": _c_read_file,
+                  "clis": {"read_file": _h_read_file}},
+    "write_file": {"sig": {"path", "content"}, "prio": 0, "to_c": _c_write_file,
+                   "clis": {"write_file": _h_write_file}},
+    "patch": {"sig": {"path", "old_string", "new_string"}, "prio": 0, "to_c": _c_patch,
+              "clis": {"edit_file": _h_patch}},
+    "search_files": {"sig": {"pattern"}, "prio": 0, "to_c": _c_search_files,
+                     "clis": {"search": _h_search_files}},
+    "web_search": {"sig": {"query"}, "prio": 0, "to_c": _c_web_search,
+                   "clis": {"web_search": _h_web_search}},
+    "web_extract": {"sig": {"urls"}, "prio": 0, "to_c": _c_web_extract,
+                    "clis": {"web_fetch": _h_web_extract}},
+    "memory": {"sig": {"target", "operations"}, "prio": 0, "to_c": _c_memory,
+               "clis": {"add_memory": _h_memory_add, "edit_memory": _h_memory_edit}},
+    "todo_list": {"sig": {"todos"}, "prio": 0, "to_c": _c_todo,
+                  "clis": {"write_todos": _h_todo}},
+    "skill_view": {"sig": {"name"}, "prio": 0, "to_c": _c_skill_view,
+                   "clis": {"read_skill": _h_skill_view}},
+    "delegate_task": {"sig": {"tasks"}, "prio": 0, "to_c": _c_delegate,
+                      "clis": {"subagent_spawn": _h_delegate}},
+}
+
+# --- OpenCode / Claude Code adapters ------------------------------------
+# Built from live OpenCode 2.3.0 tool dumps (glob/grep/skill/subagent/shell)
+# and Claude Code's documented Glob/Grep/Bash/Skill/Task schemas. Adapter
+# functions may return None to say "not my kind of call" so the next
+# candidate answers (glob takes file-name searches, grep content searches).
+
+_CWD_LINE_RX = re.compile(
+    r"(?im)^[\s\-*>`]*(?:primary\s+)?(?:current\s+)?(?:working directory|cwd)\s*[:=]\s*`?(/[^\s`'\"<]*)")
+_ANY_PAT = ("", "^", "$", ".*", ".", "*", ".+", "^.*$", "^.*")
+
+
+def _req_cwd(messages):
+    """Working directory announced in the harness prompt (OpenCode, Claude Code)."""
+    for m in (messages or [])[:6]:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+        if isinstance(c, str):
+            mm = _CWD_LINE_RX.search(c)
+            if mm:
+                return mm.group(1).rstrip("/") or "/"
+    return None
+
+
+def _rel(p):
+    """Harness wants a path relative to its working directory (OpenCode)."""
+    p = _one(p)
+    if not isinstance(p, str) or not p.strip():
+        return None
+    p = p.strip()
+    cwd = getattr(_tls, "cwd", None)
+    if cwd and os.path.isabs(p):
+        r = os.path.relpath(os.path.normpath(p), os.path.normpath(cwd))
+        if r == ".":
+            return None
+        if not r.startswith(".."):
+            return r
+    return p
+
+
+def _first_glob(a):
+    gs = a.get("glob")
+    gs = gs if isinstance(gs, list) else ([gs] if gs else [])
+    for g in gs:
+        if isinstance(g, str) and g.strip() and not g.startswith("!"):
+            return g.strip()
+    return None
+
+
+def _name_glob(a):
+    """CLI search call that is really a find-files-by-name: return its glob."""
+    g = _first_glob(a)
+    pat = a.get("pattern")
+    if g and (pat is None or str(pat).strip() in _ANY_PAT):
+        return g
+    if (not g and isinstance(pat, str) and a.get("mode") != "regex" and "*" in pat
+            and re.fullmatch(r"[\w./*{},\-\[\]?]+", pat)):
+        return pat  # model put a glob in pattern
+    return None
+
+
+def _h_glob_rel(a):  # OpenCode glob{pattern, path(relative), hidden, limit}
+    g = _name_glob(a)
+    if g is None:
+        return None
+    o = {"pattern": g}
+    p = _rel(a.get("paths"))
+    if p:
+        o["path"] = p
+    if a.get("hidden"):
+        o["hidden"] = True
+    if _int(a.get("max_matches")) > 0:
+        o["limit"] = _int(a["max_matches"])
+    return o
+
+
+def _h_glob_abs(a):  # Claude Code Glob{pattern, path}
+    g = _name_glob(a)
+    if g is None:
+        return None
+    o = {"pattern": g}
+    p = _one(a.get("paths"))
+    if p:
+        o["path"] = p
+    return o
+
+
+def _c_glob(a):
+    o = {"pattern": "^", "mode": "regex", "glob": [str(a.get("pattern") or "**/*")],
+         "output_mode": "files_with_matches"}
+    if a.get("path"):
+        o["paths"] = [a["path"]]
+    if a.get("hidden"):
+        o["hidden"] = True
+    if _int(a.get("limit")) > 0:
+        o["max_matches"] = _int(a["limit"])
+    return "search", o
+
+
+def _h_oc_grep(a):  # OpenCode grep{pattern, path, include, literal, caseSensitive, limit}
+    g = _name_glob(a)
+    o = {}
+    if g is not None:  # no glob tool offered: list files whose content is non-empty
+        o.update({"pattern": ".", "include": g})
+    else:
+        pat = a.get("pattern")
+        o["pattern"] = pat if isinstance(pat, str) and pat else "."
+        if a.get("mode") != "regex" and o["pattern"] != ".":
+            o["literal"] = True
+        fg = _first_glob(a)
+        if fg:
+            o["include"] = fg
+    p = _rel(a.get("paths"))
+    if p:
+        o["path"] = p
+    if isinstance(a.get("case_sensitive"), bool):
+        o["caseSensitive"] = a["case_sensitive"]
+    if _int(a.get("max_matches")) > 0:
+        o["limit"] = _int(a["max_matches"])
+    return o
+
+
+def _c_oc_grep(a):
+    o = {"pattern": a.get("pattern", ""), "mode": "literal" if a.get("literal") else "regex"}
+    if a.get("include"):
+        o["glob"] = [a["include"]]
+    if a.get("path"):
+        o["paths"] = [a["path"]]
+    if isinstance(a.get("caseSensitive"), bool):
+        o["case_sensitive"] = a["caseSensitive"]
+    if _int(a.get("limit")) > 0:
+        o["max_matches"] = _int(a["limit"])
+    return "search", o
+
+
+def _h_cc_grep(a):  # Claude Code Grep{pattern, path, glob, output_mode, -i, -n, -C, head_limit}
+    g = _name_glob(a)
+    if g is not None:
+        o = {"pattern": ".", "glob": g, "output_mode": "files_with_matches"}
+    else:
+        pat = a.get("pattern")
+        pat = pat if isinstance(pat, str) and pat else "."
+        o = {"pattern": pat if a.get("mode") == "regex" or pat == "." else _rx_escape(pat)}
+        fg = _first_glob(a)
+        if fg:
+            o["glob"] = fg
+        o["output_mode"] = ("files_with_matches" if a.get("output_mode") == "files_with_matches"
+                            else "content")
+        if o["output_mode"] == "content":
+            o["-n"] = True
+        ctx = max(_int(a.get("context_after")), _int(a.get("context_before")))
+        if ctx > 0:
+            o["-C"] = ctx
+    p = _one(a.get("paths"))
+    if p:
+        o["path"] = p
+    if a.get("case_sensitive") is False:
+        o["-i"] = True
+    if _int(a.get("max_matches")) > 0:
+        o["head_limit"] = _int(a["max_matches"])
+    return o
+
+
+def _c_cc_grep(a):
+    o = {"pattern": a.get("pattern", ""), "mode": "regex"}
+    if a.get("glob"):
+        o["glob"] = [a["glob"]]
+    if a.get("path"):
+        o["paths"] = [a["path"]]
+    if a.get("output_mode") == "files_with_matches":
+        o["output_mode"] = "files_with_matches"
+    if a.get("-i"):
+        o["case_sensitive"] = False
+    if _int(a.get("-C")) > 0:
+        o["context_after"] = o["context_before"] = _int(a["-C"])
+    if _int(a.get("head_limit")) > 0:
+        o["max_matches"] = _int(a["head_limit"])
+    return "search", o
+
+
+def _h_oc_shell(a):  # OpenCode shell{command, workdir, timeout(ms), background}
+    o = {}
+    if "command" in a:
+        o["command"] = a["command"]
+    if a.get("workdir"):
+        o["workdir"] = a["workdir"]
+    t = _int(a.get("timeout_ms"))
+    if t > 0:
+        o["timeout"] = t
+    o["description"] = a.get("description") or _bash_description(a.get("command"))
+    return o
+
+
+def _h_cc_bash(a):  # Claude Code Bash{command, description, timeout(ms)} - no workdir
+    o = {}
+    if "command" in a:
+        cmd = a["command"]
+        if a.get("workdir"):
+            cmd = "cd %s && %s" % (shlex.quote(str(a["workdir"])), cmd)
+        o["command"] = cmd
+    t = _int(a.get("timeout_ms"))
+    if t > 0:
+        o["timeout"] = min(t, 600000)
+    o["description"] = a.get("description") or _bash_description(a.get("command"))
+    return o
+
+
+def _c_shell_ms(a):
+    o = {"command": a.get("command", ""),
+         "description": a.get("description") or _bash_description(a.get("command"))}
+    if a.get("workdir"):
+        o["workdir"] = a["workdir"]
+    if _int(a.get("timeout")) > 0:
+        o["timeout_ms"] = _int(a["timeout"])
+    return "bash", o
+
+
+def _h_oc_skill(a):
+    n = a.get("name") or a.get("id")
+    return {"id": n} if n else {}
+
+
+def _c_oc_skill(a):
+    return "read_skill", {"name": a.get("id", "")}
+
+
+def _h_cc_skill(a):
+    n = a.get("name") or a.get("skill")
+    return {"skill": n} if n else {}
+
+
+def _c_cc_skill(a):
+    return "read_skill", {"name": a.get("skill", "")}
+
+
+def _short_label(a):
+    s = a.get("task_name") or a.get("role") or a.get("objective") or "Subagent task"
+    return " ".join(str(s).split()[:5])[:60]
+
+
+def _h_oc_subagent(a):  # OpenCode subagent{agent, description, prompt}
+    if not a.get("objective"):
+        return {}
+    kind = str(a.get("subagent_type") or a.get("role") or "").lower()
+    return {"agent": "explore" if kind.startswith("explor") else "general",
+            "description": _short_label(a), "prompt": a["objective"]}
+
+
+def _c_oc_subagent(a):
+    return "subagent_spawn", {"command_id": "history", "role": a.get("description") or "worker",
+                              "objective": a.get("prompt", "")}
+
+
+def _h_cc_task(a):  # Claude Code Task/Agent{description, prompt, subagent_type}
+    if not a.get("objective"):
+        return {}
+    kind = str(a.get("subagent_type") or a.get("role") or "").lower()
+    return {"description": _short_label(a), "prompt": a["objective"],
+            "subagent_type": "Explore" if kind.startswith("explor") else "general-purpose"}
+
+
+def _c_cc_task(a):
+    return "subagent_spawn", {"command_id": "history", "role": a.get("description") or "worker",
+                              "objective": a.get("prompt", "")}
+
+
+_OC_CC = {
+    "shell": {"sig": {"command", "workdir", "timeout"}, "prio": 1, "to_c": _c_shell_ms,
+              "clis": {"bash": _h_oc_shell}},
+    "Bash": {"sig": {"command"}, "prio": 1, "to_c": _c_shell_ms,
+             "clis": {"bash": _h_cc_bash}},
+    "glob": {"sig": {"pattern"}, "prio": 0, "alt": True, "to_c": _c_glob,
+             "clis": {"search": _h_glob_rel}},
+    "Glob": {"sig": {"pattern"}, "prio": 0, "alt": True, "to_c": _c_glob,
+             "clis": {"search": _h_glob_abs}},
+    "grep": {"sig": {"pattern", "include"}, "prio": 1, "alt": True, "to_c": _c_oc_grep,
+             "clis": {"search": _h_oc_grep}},
+    "Grep": {"sig": {"pattern"}, "prio": 1, "alt": True, "to_c": _c_cc_grep,
+             "clis": {"search": _h_cc_grep}},
+    "skill": {"sig": {"id"}, "prio": 0, "to_c": _c_oc_skill,
+              "clis": {"read_skill": _h_oc_skill}},
+    "Skill": {"sig": {"skill"}, "prio": 0, "to_c": _c_cc_skill,
+              "clis": {"read_skill": _h_cc_skill}},
+    "subagent": {"sig": {"agent", "prompt"}, "prio": 0, "to_c": _c_oc_subagent,
+                 "clis": {"subagent_spawn": _h_oc_subagent}},
+    "Task": {"sig": {"prompt", "description"}, "prio": 0, "to_c": _c_cc_task,
+             "clis": {"subagent_spawn": _h_cc_task}},
+    "Agent": {"sig": {"prompt", "description"}, "prio": 0, "to_c": _c_cc_task,
+              "clis": {"subagent_spawn": _h_cc_task}},
+}
+ADAPTERS.update(_OC_CC)
+
+
+# Generic-path priority when several harness tools map to one CLI tool.
+HARNESS_PRIO = {"shell": 1, "Bash": 1, "run_commands": 2, "execute": 3}
+
+
 def map_tools(harness_tools):
     """Map harness tools to verbatim CLI defs.
 
     Returns (namespace_tools, forward, errors); forward maps the harness
-    tool name to {"cli", "props", "to_cli", "to_harness"} and errors lists
-    unmappable harness tool names.
+    tool name to {"cli", "clis", "to_c", "prio", "order", "props", "req",
+    "to_cli", "to_harness"} and errors lists unmappable harness tool names.
     """
     fns, forward, errors = [], {}, []
-    for t in harness_tools or []:
+    for order, t in enumerate(harness_tools or []):
         name, props, req = _harness_tool_def(t)
         base = name[5:] if name.startswith("muse.") else name
+        ad = ADAPTERS.get(base)
+        if ad and ad["sig"] <= props:
+            ok = [c for c in ad["clis"] if c in VERBATIM_TOOLS]
+            if not ok:
+                errors.append(name or "?")
+                continue
+            for c in ok:
+                if VERBATIM_TOOLS[c] not in fns:
+                    fns.append(VERBATIM_TOOLS[c])
+            forward[name] = {"cli": ok[0], "clis": {c: ad["clis"][c] for c in ok},
+                             "to_c": ad["to_c"], "prio": ad["prio"], "order": order,
+                             "alt": bool(ad.get("alt")),
+                             "props": props, "req": req, "to_cli": {}, "to_harness": {}}
+            continue
         entry = HARNESS_MAP.get(base)
         if entry:
             cli_name, argmap = entry
@@ -812,7 +1410,9 @@ def map_tools(harness_tools):
         if v not in fns:
             fns.append(v)
         cli_params = (v.get("parameters") or {})
-        forward[name] = {"cli": cli_name, "props": props, "req": req,
+        forward[name] = {"cli": cli_name, "clis": {cli_name: None}, "to_c": None,
+                         "prio": HARNESS_PRIO.get(base, 0 if base == cli_name else 5),
+                         "order": order, "props": props, "req": req,
                          "cli_props": set((cli_params.get("properties") or {}).keys()),
                          "cli_req": set(cli_params.get("required") or []),
                          "to_cli": dict(argmap),
@@ -822,13 +1422,195 @@ def map_tools(harness_tools):
     return ns, forward, errors
 
 
+TOOLSET_DIR = os.path.join(CONF_DIR, "toolsets")
+
+
+_CWD_RX = re.compile(r"(?i)(working directory|current directory|cwd|workspace root|project root)\s*[:=]\s*\S")
+
+
+def _record_toolset(htools, req, dropped):
+    """Keep one copy of each distinct harness toolset (for debugging mappings)."""
+    try:
+        names = sorted(_harness_tool_def(t)[0] for t in htools or [])
+        key = uuid.uuid5(uuid.NAMESPACE_OID, ",".join(names)).hex[:12]
+        path = os.path.join(TOOLSET_DIR, key + ".json")
+        if os.path.exists(path):
+            return
+        os.makedirs(TOOLSET_DIR, exist_ok=True)
+        env = []
+        for m in (req.get("messages") or [])[:3]:
+            c = m.get("content") if isinstance(m, dict) else ""
+            c = c if isinstance(c, str) else json.dumps(c)
+            env += [ln.strip()[:200] for ln in c.splitlines()
+                    if _CWD_RX.search(ln)][:8]
+        with open(path, "w") as f:
+            json.dump({"seen": int(time.time()), "names": names, "dropped": dropped,
+                       "env_hints": env, "tools": htools}, f, indent=1)
+    except Exception:
+        pass
+
+
+def _candidates(cli_short, forward):
+    """Harness tools that can run a CLI call, best first (prio, request order)."""
+    c = [((e.get("prio", 5), e.get("order", 0)), hn) for hn, e in forward.items()
+         if cli_short in (e.get("clis") or {})]
+    return [hn for _, hn in sorted(c)]
+
+
+def _pick_harness(cli_short, forward):
+    c = _candidates(cli_short, forward)
+    return c[0] if c else None
+
+
+def cli_call_to_harness(cli_short, args, forward):
+    """Model's CLI-shaped call -> (harness tool name, harness args)."""
+    cands = _candidates(cli_short, forward)
+    if not cands:
+        return cli_short, args
+    for hn in cands:
+        e = forward[hn]
+        props = e.get("props") or set()
+        fn = (e.get("clis") or {}).get(cli_short)
+        if fn is not None:
+            out = fn(args)
+            if out is None:
+                continue  # adapter declines (e.g. glob for a content search)
+            if props:
+                out = {k: v for k, v in out.items() if k in props}
+            return hn, out
+        return hn, _generic_to_harness(hn, e, args)
+    hn = cands[0]
+    return hn, _generic_to_harness(hn, forward[hn], args)
+
+
+def _generic_to_harness(hn, e, args):
+    """Rename path for harness tools without an exact adapter."""
+    props = e.get("props") or set()
+    inv = e.get("to_harness") or {}
+    hargs = {inv.get(k, k): v for k, v in args.items()}
+    out = {k: v for k, v in hargs.items() if k in props or not props}
+    if hn == "execute" and "code" in props and not out.get("code"):
+        src = args.get("command") or args.get("script")
+        if src:
+            out["code"] = src
+    if not out and hargs:
+        out = hargs  # harness declared only wrapper args: pass through
+    if "description" in props and "description" not in out and "command" in args:
+        out["description"] = _bash_description(args.get("command"))
+    return out
+
+
+def harness_call_to_cli(hn, args, forward):
+    """Harness-shaped history call -> (CLI tool name, CLI args), or None."""
+    e = forward.get(hn)
+    if e is None:
+        return None
+    if e.get("to_c") is not None:
+        return e["to_c"](args)
+    cli_args = {e["to_cli"].get(k, k): v for k, v in args.items()}
+    if e["cli"] == "bash" and "description" not in cli_args:
+        cli_args["description"] = _bash_description(cli_args.get("command"))
+    return e["cli"], cli_args
+
+
+def tool_session_note(forward, dropped):
+    """Instructions telling the model how the harness's tool names map to
+    the tools it actually sees, and which ones do not exist here."""
+    chosen = {}
+    for hn, e in forward.items():
+        for c in (e.get("clis") or {}):
+            if _pick_harness(c, forward) == hn or e.get("alt"):
+                chosen.setdefault(hn, []).append(c)
+    hints = []
+    for hn, clis in chosen.items():
+        base = hn[5:] if hn.startswith("muse.") else hn
+        if base not in clis:
+            hints.append("%s = %s" % (base, " / ".join(clis)))
+    parts = []
+    alts = sorted((hn[5:] if hn.startswith("muse.") else hn) for hn, e in forward.items()
+                  if e.get("alt") and "search" in (e.get("clis") or {}))
+    if len(alts) > 1:
+        hints = [h for h in hints if not h.endswith("= search")]
+        hints.append("%s = search (find files by name: glob [\"**/NAME\"], pattern \"^\", "
+                     "mode \"regex\"; search file contents: pattern plus optional glob)"
+                     % " / ".join(alts))
+    if hints:
+        parts.append("Tool names used in these instructions correspond to your "
+                     "tools as follows: %s. When the instructions say to use the "
+                     "name on the left, call the tool on the right." % "; ".join(hints))
+    if any((hn[5:] if hn.startswith("muse.") else hn) == "execute_code" and hn not in chosen
+           for hn in forward):
+        parts.append("execute_code = run Python through bash (python3 -c or a heredoc).")
+    if dropped:
+        parts.append("These tools do not exist in this session; never call them: %s. "
+                     "Do that work with bash instead, and if you need to ask the user "
+                     "something, ask it in your reply text."
+                     % ", ".join(sorted(set(dropped))))
+    return " ".join(parts)
+
+
+def _normalize_responses_history(messages, forward):
+    """Translate/drop Responses-API history items before chat mapping.
+
+    - {type: reasoning, encrypted_content/photo}: dropped (opaque, one-way)
+    - {type: function_call, call_id, name, arguments}: -> assistant msg with
+      tool_calls (name stripped of muse. prefix), only if mappable
+    - {type: function_call_output, call_id, output}: -> tool msg
+    - content parts {type: reasoning}: dropped from any message content
+    """
+    out = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        t = m.get("type")
+        if t == "reasoning":
+            continue
+        if t == "function_call":
+            name = (m.get("name") or "")
+            base = name[5:] if name.startswith("muse.") else name
+            if base not in forward and name not in forward:
+                continue
+            out.append({"role": "assistant", "content": None,
+                        "tool_calls": [{"id": m.get("call_id", ""), "type": "function",
+                                        "function": {"name": name,
+                                                     "arguments": m.get("arguments", "{}") if isinstance(m.get("arguments", ""), str) else json.dumps(m.get("arguments") or {})}}]})
+            continue
+        if t == "function_call_output":
+            out.append({"role": "tool", "tool_call_id": m.get("call_id", ""),
+                        "content": m.get("output", "")})
+            continue
+        # chat-shaped: strip reasoning parts from content lists
+        c = m.get("content")
+        if isinstance(c, list):
+            c2 = [p for p in c if not (isinstance(p, dict) and p.get("type") in ("reasoning", "reasoning_text"))]
+            if len(c2) != len(c):
+                m = dict(m); m["content"] = c2
+        out.append(m)
+    return out
+
 def messages_to_items(messages, forward):
-    """OpenAI messages (+tool_calls/tool results) -> (instructions, items)."""
+    """OpenAI messages (+tool_calls/tool results) -> (instructions, items).
+
+    Normalizes Responses-style history that Hermes/OpenCode may replay after
+    a model/api_mode switch: drops encrypted reasoning blobs and content
+    parts of type reasoning, and drops orphan function_call_output items
+    (tool results whose matching assistant call is not in this request's
+    mapped calls) instead of forwarding a guaranteed-400 to upstream.
+    Full Responses-API shaped items (type=function_call/function_call_output
+    as top-level messages) are translated to the chat shape first.
+    """
+    messages = _normalize_responses_history(messages or [], forward)
     instructions, items = [], []
+    seen_call_ids = set()
+    text_calls, pending_notes = {}, []
     for m in messages or []:
         if not isinstance(m, dict):
             continue
         role = m.get("role", "user")
+        if pending_notes and role != "tool":
+            items.append({"type": "message", "role": "user",
+                          "content": "\n\n".join(pending_notes)})
+            pending_notes = []
         raw_content = m.get("content", "")
         parts = openai_content_to_items(raw_content)
         content = "\n".join(p.get("text", "") for p in parts if p.get("type") == "input_text")
@@ -837,33 +1619,53 @@ def messages_to_items(messages, forward):
             if content.strip():
                 instructions.append(content)
         elif role == "assistant" and m.get("tool_calls"):
-            if has_media:
-                items.append({"type": "message", "role": "assistant",
-                              "content": parts})
-            elif content.strip():
-                items.append({"type": "message", "role": "assistant",
-                              "content": content})
+            fcalls, notes = [], []
             for tc in m["tool_calls"]:
                 if not isinstance(tc, dict):
                     continue
                 fn = tc.get("function", {}) or {}
-                entry = forward.get(fn.get("name", ""))
-                if entry is None:
-                    continue
+                hname = fn.get("name", "")
+                raw_args = fn.get("arguments", "") or "{}"
                 try:
-                    args = json.loads(fn.get("arguments", "") or "{}")
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 except ValueError:
                     args = {}
                 if not isinstance(args, dict):
                     args = {}
-                cli_args = {entry["to_cli"].get(k, k): v for k, v in args.items()}
-                items.append({"type": "function_call",
-                              "call_id": tc.get("id", ""),
-                              "name": "muse." + entry["cli"],
-                              "arguments": json.dumps(cli_args)})
+                conv = harness_call_to_cli(hname, args, forward)
+                if conv is None:
+                    # tool not offered this turn: keep the context as text
+                    notes.append("[called tool %s with %s]" % (
+                        hname, (raw_args if isinstance(raw_args, str) else json.dumps(raw_args))[:800]))
+                    text_calls[tc.get("id", "")] = hname
+                    continue
+                cli_name, cli_args = conv
+                seen_call_ids.add(tc.get("id", ""))
+                fcalls.append({"type": "function_call",
+                               "call_id": tc.get("id", ""),
+                               "name": "muse." + cli_name,
+                               "arguments": json.dumps(cli_args)})
+            if has_media:
+                items.append({"type": "message", "role": "assistant",
+                              "content": parts})
+                if notes:
+                    items.append({"type": "message", "role": "assistant",
+                                  "content": "\n".join(notes)})
+            else:
+                text = "\n".join([content] * bool(content.strip()) + notes)
+                if text.strip():
+                    items.append({"type": "message", "role": "assistant",
+                                  "content": text})
+            items.extend(fcalls)
         elif role == "tool":
+            tid = m.get("tool_call_id", "")
+            if tid in text_calls:
+                pending_notes.append("[result of tool %s]\n%s" % (text_calls[tid], content[:4000]))
+                continue
+            if tid not in seen_call_ids:
+                continue  # orphan output: upstream 400s; drop (see docstring)
             items.append({"type": "function_call_output",
-                          "call_id": m.get("tool_call_id", ""),
+                          "call_id": tid,
                           "output": content})
             if has_media:
                 items.append({"type": "message", "role": "user", "content":
@@ -885,6 +1687,9 @@ def messages_to_items(messages, forward):
             elif content.strip():
                 items.append({"type": "message", "role": "user",
                               "content": content})
+    if pending_notes:
+        items.append({"type": "message", "role": "user",
+                      "content": "\n\n".join(pending_notes)})
     return "\n\n".join(instructions), items
 
 
@@ -1314,21 +2119,21 @@ class H(http.server.BaseHTTPRequestHandler):
         harness to execute. Stateless: history is replayed every turn.
         """
         ns_tools, forward, errors = map_tools(htools)
+        _tls.cwd = _req_cwd(req.get("messages"))
+        _record_toolset(htools, req, errors)
         if not ns_tools[0]["tools"]:
             self._send(400, json.dumps({
                 "error": "unmappable tools: %s. Mappable: shell, read, write, edit or exact CLI tool names"
                 % ", ".join(errors or ["?"])}).encode())
             return
         dropped = errors  # harness tools with no verbatim equivalent; model never sees them
-        rev = {}
-        for hn, e in forward.items():
-            rev.setdefault(e["cli"], hn)
         tc = req.get("tool_choice", "auto")
         if isinstance(tc, dict):
-            self._send(400, b'{"error":"specific-function tool_choice not supported; use auto/required/none"}')
-            return
+            tc = "auto"  # upstream only supports auto; degrade named choices
         if tc not in ("auto", "required", "none"):
             tc = "auto"
+        if tc in ("required", "none"):
+            tc = "auto"  # upstream rejects required/none with 400; auto is the only supported value
         instructions, items = messages_to_items(req.get("messages", []), forward)
         if not items:
             self._send(400, b'{"error":"empty prompt"}')
@@ -1340,11 +2145,9 @@ class H(http.server.BaseHTTPRequestHandler):
                    "reasoning": {"effort": effort, "summary": "auto"},
                    "include": ["reasoning.encrypted_content"],
                    "prompt_cache_key": PROXY_CACHE_KEY}
-        if dropped:
-            note = ("Tool availability in this session: the tools %s are NOT available "
-                    "and will fail if called. Use shell/read/write/edit/search instead."
-                    % ", ".join(sorted(set(dropped))))
-            instructions = (instructions + "\n" + note) if instructions else note
+        note = tool_session_note(forward, dropped)
+        if note:
+            instructions = (instructions + "\n\n" + note) if instructions else note
         if instructions:
             payload["instructions"] = instructions
         try:
@@ -1370,92 +2173,33 @@ class H(http.server.BaseHTTPRequestHandler):
         details_out = usage0.get("output_tokens_details", {}) or {}
         calls = response_calls(resp)
         if calls:
-            ocs = []
+            ocs, missing = [], []
             for c in calls:
                 cname = c.get("name", "")
                 short = cname[5:] if cname.startswith("muse.") else cname
-                hn = rev.get(short, short)
-                entry = forward.get(hn)
+                raw = c.get("arguments", "") or "{}"
                 try:
-                    args = json.loads(c.get("arguments", "") or "{}")
+                    args = json.loads(raw) if isinstance(raw, str) else raw
                 except ValueError:
                     args = {}
                 if not isinstance(args, dict):
                     args = {}
-                if entry is not None:
-                    inv, props = entry["to_harness"], entry["props"]
-                    # CLI arg -> harness arg, keep only harness-declared props
-                    hargs = {inv.get(k, k): v for k, v in args.items()}
-                    args = {k: v for k, v in hargs.items() if k in props or not props}
-                    # If filtering dropped everything (harness declared only
-                    # wrapper args like execute.code), fall back unfiltered.
-                    if not args and hargs:
-                        args = hargs
+                hn, hargs = cli_call_to_harness(short, args, forward)
+                e = forward.get(hn)
+                if e is not None:
+                    gap = sorted(set(e.get("req") or ()) - set(hargs))
+                    if gap:
+                        # Not filled with placeholders: the harness returns a
+                        # validation error to the model, which can fix it.
+                        missing.append("%s missing %s" % (hn, ",".join(gap)))
                 ocs.append({"id": c.get("call_id", ""), "type": "function",
                             "function": {"name": hn,
-                                         "arguments": json.dumps(args)}})
-            # Fail loudly (not silently) if required harness args are missing
-            # after translation — e.g. a rename the harness doesn't declare.
-            # Fill synthetic defaults for mapped tools the upstream schema
-            # requires but the harness doesn't declare (bash.description)
-            # or the model omitted; a 400 here wedges the harness turn.
-            _defaults = {"description": "run", "command": "true", "code": "true",
-                         "pattern": "**/*", "name": "", "path": "."}
-            for o in ocs:
-                try:
-                    a = json.loads(o["function"]["arguments"])
-                except ValueError:
-                    a = {}
-                if not isinstance(a, dict):
-                    a = {}
-                changed = False
-                _e = forward.get(o["function"]["name"]) or {}
-                _inv = _e.get("to_harness", {})
-                # execute wrapper: code must carry the bash command/script value
-                if o["function"]["name"] == "execute" and "code" in _e.get("props", set()):
-                    if a.get("code") in (None, "true", ""):
-                        a["code"] = a.get("command") or a.get("script") or a.get("code") or "true"
-                        changed = True
-                for ck in _e.get("cli_req", set()):
-                    hk = _inv.get(ck, ck)
-                    if hk not in a:
-                        # value model emitted under an alias of same cli arg
-                        _src = next((a[k] for k, v in _e.get("to_cli", {}).items() if v == ck and k in a), None)
-                        # also: model may emit cli arg name itself (command) which passes through as-is
-                        if _src is None and ck in a:
-                            _src = a[ck]
-                        a[hk] = _src if _src is not None else _defaults.get(hk, _defaults.get(ck, "run" if ck == "description" else ""))
-                        changed = True
-                for k in _e.get("req", set()):
-                    if k not in a:
-                        a[k] = _defaults.get(k, "")
-                        changed = True
-                # bash verbatim requires description even if harness doesn't
-                if changed:
-                    o["function"]["arguments"] = json.dumps(a)
-            bad = []
-            for o in ocs:
-                entry = forward.get(o["function"]["name"])
-                if entry is None:
-                    continue
-                try:
-                    a = json.loads(o["function"]["arguments"])
-                except ValueError:
-                    a = {}
-                _want = set(entry["req"]) | {entry.get("to_harness", {}).get(c, c) for c in entry.get("cli_req", set())}
-                missing = sorted(_want - set(a.keys() if isinstance(a, dict) else []))
-                if missing:
-                    bad.append("%s missing %s" % (o["function"]["name"], ",".join(missing)))
-            if bad:
-                log_ledger({"endpoint": "chat/completions", "model": model,
-                            "stream": stream, "http": 400, "tools": True, "finish": "error", **_req_knobs(req),
-                            "error": "untranslatable args: %s" % "; ".join(bad)})
-                self._send(400, json.dumps({
-                    "error": "cannot translate tool args for this harness: %s" % "; ".join(bad)}).encode())
-                return
+                                         "arguments": json.dumps(hargs)}})
             log_ledger({"endpoint": "chat/completions", "model": resp.get("model", model),
                         "stream": stream, "http": status, "tools": True,
                         "tool_calls": [o["function"]["name"] for o in ocs],
+                        "cli_calls": [c.get("name", "") for c in calls],
+                        "missing_args": missing or None,
                         "dropped_tools": dropped,
                         "finish": (resp.get("status") or "completed") if isinstance(resp, dict) else "?",
                         **_req_knobs(req),

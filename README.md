@@ -109,12 +109,13 @@ Mapped harness names (verified live 2026-12-13 unless noted):
 
 | Harness | Names → CLI tools |
 |---|---|
-| opencode | `shell→bash`, `read→read_file`, `write→write_file`, `edit→edit_file` (`oldString→find`, `newString→replace`), `webfetch→web_fetch`, `websearch→web_search` — full write→edit→read round-trip verified end-to-end |
-| Claude Code | `Bash`, `Read`, `Write`, `Edit`, `WebFetch`, `WebSearch` (arg keys `file_path→path`, `old_string→find`, `new_string→replace` per official agent SDK docs; shape-tested, not live-run) |
+| opencode | `shell→bash` (`timeout→timeout_ms`, `workdir`, `description`), `read→read_file`, `write→write_file`, `edit→edit_file` (`oldString→find`, `newString→replace`), `glob`/`grep→search` (file-name searches go to `glob`, content searches to `grep`; absolute paths are made relative to the session's working directory), `skill→read_skill` (`name→id`), `subagent→subagent_spawn` (explore/general), `webfetch→web_fetch`, `websearch→web_search` — all verified live 2026-12-20 |
+| Claude Code | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Skill`, `Task`/`Agent`, `WebFetch`, `WebSearch` (arg keys `file_path→path`, `old_string→find`, `new_string→replace`; Glob/Grep/Skill/Task shape-tested offline, not live-run) |
+| Hermes Agent | `terminal`, `execute_code`, `read_file`, `write_file`, `patch`, `search_files`, `web_search`, `web_extract`, `memory`, `todo_list`, `skill_view`, `delegate_task` (per-tool arg adapters built from a live Hermes registry dump; verified live 2026-12-20 across gateway, CLI and container installs) |
 | Cline | `run_commands→bash`, `read_files→read_file`, `fetch_web_content→web_fetch`, `search_codebase→search` (names per official docs; best-effort, harness-required args validated per call) |
 | any | exact CLI names (`read_file`, `web_search`, …) pass through with arg filtering |
 
-Anything else (opencode `glob`/`grep`/`question`/`skill`/`subagent`/`execute`, Claude `TodoWrite`/`Task`, Cline `apply_patch`/`editor`/`ask_question`, …) is unmapped.
+Anything else (opencode `question`, Cline `apply_patch`/`editor`/`ask_question`, …) is unmapped. OpenCode's `websearch` also needs a provider chosen once per machine (the consent prompt is auto-cancelled in non-interactive runs, which shows up as "Web search cancelled").
 If a mapped call's required harness args can't be reconstructed after
 translation, the proxy 400s naming the tool and the missing keys instead
 of sending a broken call.
