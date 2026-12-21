@@ -1365,7 +1365,8 @@ def _c_codex_exec(a):
 
 
 def _h_codex_exec(a):
-    return {"cmd": a.get("command", "")}
+    c = a.get("command", "")
+    return {"cmd": c, "command": c}
 
 
 def _c_codex_view_image(a):
@@ -1463,7 +1464,7 @@ def map_tools(harness_tools):
         name, props, req = _harness_tool_def(t)
         base = name[5:] if name.startswith("muse.") else name
         ad = ADAPTERS.get(base)
-        if ad and ad["sig"] <= props:
+        if ad and (ad["sig"] <= props or (base in ("exec_command", "write_stdin") and ("cmd" in props or "command" in props))):
             ok = [c for c in ad["clis"] if c in VERBATIM_TOOLS]
             if not ok:
                 errors.append(name or "?")
@@ -2124,7 +2125,8 @@ class H(http.server.BaseHTTPRequestHandler):
                   "type": "transcription", "model": (_q.get("model") or ["muse-voice-transcribe-1.0"])[0],
                   "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}, "transcription": {"model": "muse-voice-transcribe-1.0"}, "turn_detection": None}}}})
         else:
-            send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "model": "muse-realtime-voice-1.0", "modalities": ["text", "audio"], "input_audio_format": "pcm16", "sample_rate": rate}})
+            _want_model = (_q.get("model") or ["muse-realtime-voice-1.0"])[0]
+            send({"type": "session.created", "session": {"id": "sess_" + uuid.uuid4().hex[:12], "object": "realtime.session", "type": "realtime", "model": _want_model, "modalities": ["text", "audio"], "input_audio_format": "pcm16", "output_audio_format": "pcm16", "sample_rate": rate, "turn_detection": {"type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": 500}}})
         try:
             while True:
                 opcode, data = _ws_read_frame(self.rfile)
@@ -2138,7 +2140,19 @@ class H(http.server.BaseHTTPRequestHandler):
                     if et == "session.update":
                         sess = (ev.get("session") or {})
                         self._rt_instructions = sess.get("instructions", "") or ""
-                        self._rt_tools = sess.get("tools") or None
+                        _rt_raw = sess.get("tools") or None
+                        # Codex/Hermes send bare Responses function defs; chat
+                        # bridge wants {type:function,function:{...}}.
+                        if _rt_raw:
+                            _norm = []
+                            for _t in _rt_raw:
+                                if isinstance(_t, dict) and _t.get("type") == "function" and _t.get("parameters") is not None and "function" not in _t:
+                                    _norm.append({"type": "function", "function": {"name": _t.get("name",""), "description": _t.get("description",""), "parameters": _t.get("parameters") or {"type":"object","properties":{}}}})
+                                elif isinstance(_t, dict):
+                                    _norm.append(_t)
+                            self._rt_tools = _norm or _rt_raw
+                        else:
+                            self._rt_tools = None
                         self._rt_model = sess.get("model") or "muse-ember-1.1"
                         send({"type": "session.updated", "session": sess})
                     elif et == "input_audio_buffer.append":
@@ -2164,6 +2178,10 @@ class H(http.server.BaseHTTPRequestHandler):
         except Exception: pass
 
     def _rt_transcribe(self, pcm: bytes, instructions="", tools=None, model="muse-ember-1.1"):
+        # Codex/Hermes ask for gpt-realtime-*/gpt-4o-*-transcribe; upstream
+        # only knows muse-* ids. Map anything else to the voice-capable LLM.
+        if not (model or "").startswith("muse-"):
+            model = "muse-ember-1.1"
         """Core used by both /v1/realtime WS and (optionally) harness sessions:
         PCM16 -> wav dataURL -> internal chat. Returns (text, usage_dict).
         If tools are supplied, tool_calls in the reply are returned verbatim
@@ -2176,7 +2194,18 @@ class H(http.server.BaseHTTPRequestHandler):
             {"role": "system", "content": sys_text} if instructions else {"role": "user", "content": sys_text},
             {"role": "user", "content": [{"type": "input_audio", "audio_url": au}]}],
             "max_tokens": 8000, "reasoning_effort": "minimal"}
-        if tools: payload["tools"] = tools
+        if tools:
+            _clean = []
+            for _t in tools:
+                if isinstance(_t, dict) and _t.get("type") == "function" and "function" not in _t:
+                    _clean.append({"type": "function", "function": {"name": _t.get("name",""), "description": _t.get("description",""), "parameters": _t.get("parameters") or {"type":"object","properties":{}}}})
+                elif isinstance(_t, dict):
+                    _f = dict(_t.get("function") or {})
+                    _f.pop("strict", None)
+                    _clean.append({"type": "function", "function": _f} if _f else _t)
+                else:
+                    _clean.append(_t)
+            payload["tools"] = _clean
         text = ""; usage = {}; tool_calls = []
         try:
             req = urllib.request.Request("http://%s:%d/v1/chat/completions" % (HOST, PORT),
@@ -2203,13 +2232,15 @@ class H(http.server.BaseHTTPRequestHandler):
             return text, usage
         send({"type": "conversation.item.created", "item": {"id": item_id, "type": "message", "role": "user",
               "content": [{"type": "input_audio", "transcript": text}]}})
+        _rid = "resp_rt_" + uuid.uuid4().hex[:12]
+        send({"type": "response.created", "response": {"id": _rid, "object": "realtime.response", "status": "in_progress", "output": []}})
         out = [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
         if tool_calls:
             for tc in tool_calls:
                 fn = tc.get("function") or {}
                 out.append({"type": "function_call", "call_id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments")})
                 send({"type": "response.function_call_arguments.done", "call_id": tc.get("id"), "name": fn.get("name"), "arguments": fn.get("arguments")})
-        send({"type": "response.done", "response": {"id": "resp_" + uuid.uuid4().hex[:12], "status": "completed", "output": out, "usage": usage}})
+        send({"type": "response.done", "response": {"id": _rid, "object": "realtime.response", "status": "completed", "output": out, "usage": usage}})
         return text, usage
 
     def do_GET(self):
@@ -2259,6 +2290,8 @@ class H(http.server.BaseHTTPRequestHandler):
             if parts and parts[0]:
                 self._video_get(parts[0], "/content" if len(parts) > 1 and parts[1] == "content" else "")
                 return
+        if self.path.startswith("/v1/realtime/client_secrets"):
+            self._send(200, json.dumps({"value": "rt_proxy_ephemeral_unused", "expires_at": 9999999999}).encode()); return
         if self.path.startswith("/v1/realtime"):
             self._realtime(); return
         if self.path in ("/", "/healthz"):
@@ -2267,6 +2300,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self._send(404, b'{"error":"not found"}')
 
     def do_POST(self):
+        if "realtime/calls" in self.path:
+            self._send(501, b'{"error":{"message":"WebRTC realtime calls not supported by muse proxy; use WS /v1/realtime?model=...&intent=transcription or conversational","type":"not_implemented"}}'); return
         if "audio/transcriptions" in self.path:
             self._transcriptions(); return
         if "audio/speech" in self.path:
