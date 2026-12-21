@@ -86,6 +86,7 @@ import time
 import uuid
 import http.server
 import socketserver
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -1339,6 +1340,65 @@ def _c_cc_task(a):
                               "objective": a.get("prompt", "")}
 
 
+def _c_codex_shell_command(a):
+    o = {"command": a.get("command") or "", "description": _bash_description(a.get("command"))}
+    if a.get("workdir"):
+        o["workdir"] = a["workdir"]
+    return "bash", o
+
+
+def _h_codex_shell_command(a):
+    return {"command": a.get("command", "")}
+
+
+def _c_codex_exec(a):
+    o = {"command": a.get("cmd") or a.get("command") or "",
+         "description": _bash_description(a.get("cmd") or a.get("command"))}
+    for k in ("workdir", "shell", "login", "tty"):
+        if a.get(k) is not None:
+            o[k] = a[k]
+    if isinstance(a.get("yield_time_ms"), (int, float)):
+        o["yield_time_ms"] = int(a["yield_time_ms"])
+    if isinstance(a.get("max_output_tokens"), (int, float)):
+        o["max_output_tokens"] = int(a["max_output_tokens"])
+    return "bash", o
+
+
+def _h_codex_exec(a):
+    return {"cmd": a.get("command", "")}
+
+
+def _c_codex_view_image(a):
+    return "read_file", {"path": a.get("path", "")}
+
+
+def _h_codex_view_image(a):
+    return {"path": a.get("path", "")}
+
+
+def _c_codex_plan(a):
+    plan = a.get("plan") if isinstance(a.get("plan"), list) else []
+    todos = [{"content": str(x.get("step", x))[:200], "status": ("in_progress" if x.get("status") == "in_progress" else "pending" if x.get("status") == "pending" else "completed"), "priority": "medium"} for x in plan if isinstance(x, dict)]
+    return "write_todos", {"todos": todos}
+
+
+def _h_codex_plan(a):
+    todos = a.get("todos") if isinstance(a.get("todos"), list) else []
+    plan = [{"step": str(x.get("content", ""))[:200], "status": x.get("status", "pending")} for x in todos if isinstance(x, dict)]
+    return {"plan": plan, "explanation": ""}
+
+
+def _c_codex_goal(a):
+    obj = a.get("objective") or a.get("goal") or ""
+    return "write_todos", {"todos": [{"content": obj[:200] or "goal", "status": "in_progress", "priority": "medium"}]}
+
+
+def _h_codex_goal(a):
+    todos = a.get("todos") if isinstance(a.get("todos"), list) else []
+    first = todos[0] if todos and isinstance(todos[0], dict) else {}
+    return {"objective": str(first.get("content", ""))[:500]}
+
+
 _OC_CC = {
     "shell": {"sig": {"command", "workdir", "timeout"}, "prio": 1, "to_c": _c_shell_ms,
               "clis": {"bash": _h_oc_shell}},
@@ -1354,6 +1414,27 @@ _OC_CC = {
              "clis": {"search": _h_cc_grep}},
     "skill": {"sig": {"id", "name"}, "prio": 0, "to_c": _c_oc_skill,
               "clis": {"read_skill": _h_oc_skill}},
+    # Codex CLI (exec_command/write_stdin/update_plan/view_image) — camelCase
+    # cmds: harness sends {cmd, workdir/shell/login/tty/max_output_tokens,
+    # yield_time_ms}; muse bash wants {command, description, workdir...}.
+    # to_c renames cmd->command (+description fill) so upstream sees a valid
+    # verbatim call; _h_* maps back. view_image has no verbatim twin -> read_file.
+    "exec_command": {"sig": {"cmd"}, "prio": 0, "to_c": _c_codex_exec,
+              "clis": {"bash": _h_codex_exec}},
+    "shell_command": {"sig": {"command"}, "prio": 0, "to_c": _c_codex_shell_command,
+              "clis": {"bash": _h_codex_shell_command}},
+    "write_stdin": {"sig": {"cmd"}, "prio": 0, "to_c": _c_codex_exec,
+              "clis": {"bash": _h_codex_exec}},
+    "view_image": {"sig": {"path"}, "prio": 0, "to_c": _c_codex_view_image,
+              "clis": {"read_file": _h_codex_view_image}},
+    "update_plan": {"sig": {"plan"}, "prio": 0, "to_c": _c_codex_plan,
+              "clis": {"write_todos": _h_codex_plan}},
+    "create_goal": {"sig": {"objective"}, "prio": 0, "to_c": _c_codex_goal,
+              "clis": {"write_todos": _h_codex_goal}},
+    "get_goal": {"sig": set(), "prio": 0, "to_c": _c_codex_goal,
+              "clis": {"write_todos": _h_codex_goal}},
+    "update_goal": {"sig": {"objective"}, "prio": 0, "to_c": _c_codex_goal,
+              "clis": {"write_todos": _h_codex_goal}},
     "Skill": {"sig": {"skill"}, "prio": 0, "to_c": _c_cc_skill,
               "clis": {"read_skill": _h_cc_skill}},
     "subagent": {"sig": {"agent", "prompt"}, "prio": 0, "to_c": _c_oc_subagent,
@@ -1787,6 +1868,50 @@ def _pcm16_to_wav_b64dataurl(pcm: bytes, rate=24000):
     w.writeframes(pcm); w.close()
     return "data:audio/wav;base64," + _b64.b64encode(buf.getvalue()).decode()
 
+
+def _c_apply_patch(a):
+    return "bash", {"command": "apply_patch " + shlex.quote(str(a.get("patch") or a.get("input") or "")),
+                    "description": "Apply patch via apply_patch"}
+
+
+def _h_apply_patch(a):
+    return {"patch": str(a.get("command", "")).removeprefix("apply_patch ").strip()}
+
+
+def _responses_input_to_chat(inp, instructions=None):
+    """Responses `input` (str | items) -> chat messages for the tool bridge."""
+    msgs = []
+    if instructions:
+        msgs.append({"role": "system", "content": instructions})
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+        return msgs
+    for it in (inp or []):
+        if not isinstance(it, dict):
+            continue
+        t = it.get("type")
+        if t == "function_call_output" or t == "custom_tool_call_output":
+            out = it.get("output")
+            if isinstance(out, list):
+                out = "\n".join(str(x.get("text", x)) if isinstance(x, dict) else str(x) for x in out)
+            msgs.append({"role": "tool", "tool_call_id": it.get("call_id", ""), "content": str(out or "")})
+        elif t == "function_call":
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [{
+                "id": it.get("call_id", ""), "type": "function",
+                "function": {"name": it.get("name", ""),
+                             "arguments": it.get("arguments", "{}") if isinstance(it.get("arguments", ""), str) else json.dumps(it.get("arguments") or {})}}]})
+        elif t == "custom_tool_call":
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [{
+                "id": it.get("call_id", ""), "type": "function",
+                "function": {"name": it.get("name", ""),
+                             "arguments": json.dumps({"patch": it.get("input", "")})}}]})
+        elif t == "message" or it.get("role"):
+            msgs.append({"role": it.get("role", "user"), "content": it.get("content", "")})
+        elif t in ("input_text", "output_text", "text"):
+            msgs.append({"role": "user", "content": it.get("text", "")})
+        # reasoning items dropped (opaque/one-way)
+    return msgs
+
 class H(http.server.BaseHTTPRequestHandler):
     def handle_expect_100(self):
         self.send_response_only(100); self.end_headers(); return True
@@ -1801,6 +1926,177 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+
+
+    def _anthropic_messages(self):
+        """Anthropic Messages API -> chat bridge (Claude Code harness).
+
+        Claude Code speaks POST /v1/messages (system, messages with
+        content blocks incl tool_result/tool_use, tools[{name,description,
+        input_schema}], tool_choice). Translate to chat completions +
+        verbatim tool mapping, then back to Anthropic shape
+        (content: text/tool_use blocks, stop_reason end_turn/tool_use)."""
+        t0 = time.time()
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            length = 0
+        try:
+            req = json.loads(self.rfile.read(length) if length else b"{}")
+        except Exception:
+            self._send(400, b'{"error":"invalid json"}'); return
+        if not isinstance(req, dict):
+            self._send(400, b'{"error":"invalid json"}'); return
+        model = req.get("model") or MODEL_DEFAULT
+        system = req.get("system")
+        sys_text = ""
+        if isinstance(system, str):
+            sys_text = system
+        elif isinstance(system, list):
+            sys_text = "\n".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in system)
+        chat_tools = []
+        for t in (req.get("tools") or []):
+            if isinstance(t, dict) and t.get("name"):
+                chat_tools.append({"type": "function", "function": {
+                    "name": t["name"], "description": t.get("description", ""),
+                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}}}})
+        ns_tools, forward, errors = map_tools(chat_tools)
+        dropped = errors
+        chat_msgs = []
+        if sys_text.strip():
+            chat_msgs.append({"role": "system", "content": sys_text})
+        tool_results_pending = {}
+        for m in (req.get("messages") or []):
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role", "user")
+            content = m.get("content", "")
+            if isinstance(content, str):
+                chat_msgs.append({"role": role, "content": content})
+                continue
+            if not isinstance(content, list):
+                chat_msgs.append({"role": role, "content": str(content)})
+                continue
+            texts, tcs, tres = [], [], []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                bt = blk.get("type")
+                if bt == "text":
+                    texts.append(blk.get("text", ""))
+                elif bt == "tool_use":
+                    tcs.append({"id": blk.get("id", ""), "type": "function",
+                                "function": {"name": blk.get("name", ""),
+                                             "arguments": json.dumps(blk.get("input") or {})}})
+                elif bt == "tool_result":
+                    out = blk.get("content", "")
+                    if isinstance(out, list):
+                        out = "\n".join(str(x.get("text", x)) if isinstance(x, dict) else str(x) for x in out)
+                    tres.append({"role": "tool", "tool_call_id": blk.get("tool_use_id", ""), "content": str(out)})
+                elif bt in ("image", "input_image"):
+                    src = blk.get("source") or {}
+                    if src.get("type") == "base64" and src.get("data"):
+                        texts.append("[image attached]")
+                    elif blk.get("image_url") or blk.get("url"):
+                        texts.append("[image attached]")
+            if tres:
+                chat_msgs.extend(tres)
+            if tcs:
+                chat_msgs.append({"role": "assistant", "content": "\n".join(texts) or None, "tool_calls": tcs})
+            elif texts:
+                chat_msgs.append({"role": role, "content": "\n".join(texts)})
+            elif role == "assistant":
+                chat_msgs.append({"role": "assistant", "content": ""})
+        stream = bool(req.get("stream"))
+        # Reuse _chat_tools by faking a chat req, capturing output via a shim.
+        # Simpler: call the same upstream mapping directly (mirrors _chat_tools).
+        if not ns_tools[0]["tools"] and not chat_msgs:
+            self._send(400, b'{"error":"empty prompt"}'); return
+        tc_raw = req.get("tool_choice") or {}
+        effort = "minimal"
+        instructions, items = messages_to_items(chat_msgs, forward)
+        note = tool_session_note(forward, dropped)
+        if note:
+            instructions = (instructions + "\n\n" + note) if instructions else note
+        payload = {"model": model, "input": items,
+                   "max_output_tokens": req.get("max_tokens") or MAX_TOKENS_DEFAULT,
+                   "store": False, "reasoning": {"effort": effort, "summary": "auto"},
+                   "include": ["reasoning.encrypted_content"], "prompt_cache_key": PROXY_CACHE_KEY}
+        if ns_tools[0]["tools"]:
+            payload["tools"] = ns_tools
+            payload["tool_choice"] = "auto"
+        if instructions:
+            payload["instructions"] = instructions
+        try:
+            _tls.sse_timing = None
+            status, resp, sub = upstream_stream("/responses", payload)
+        except Exception as e:
+            self._send(502, json.dumps({"error": "upstream: %s" % e}).encode()); return
+        if isinstance(sub, dict):
+            save_usage(sub, model)
+        usage0 = (resp.get("usage") or {}) if isinstance(resp, dict) else {}
+        calls = response_calls(resp) if isinstance(resp, dict) else []
+        blocks = []
+        text = response_text(resp) if isinstance(resp, dict) else ""
+        tool_uses = []
+        for c in calls:
+            cname = c.get("name", "")
+            short = cname[5:] if cname.startswith("muse.") else cname
+            raw = c.get("arguments", "") or "{}"
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            hn, hargs = cli_call_to_harness(short, args, forward)
+            tool_uses.append({"type": "tool_use", "id": c.get("call_id", "") or ("toolu_" + uuid.uuid4().hex[:16]),
+                              "name": hn, "input": hargs})
+        if text.strip():
+            blocks.append({"type": "text", "text": text})
+        blocks.extend(tool_uses)
+        if not blocks:
+            blocks = [{"type": "text", "text": ""}]
+        stop_reason = "tool_use" if tool_uses else ("max_tokens" if (isinstance(resp, dict) and resp.get("status") == "incomplete") else "end_turn")
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        out = {"id": msg_id, "type": "message", "role": "assistant", "model": model,
+               "content": blocks, "stop_reason": stop_reason, "stop_sequence": None,
+               "usage": {"input_tokens": usage0.get("input_tokens", 0) or 0,
+                         "output_tokens": usage0.get("output_tokens", 0) or 0}}
+        log_ledger({"endpoint": "messages", "model": model, "stream": stream,
+                    "http": status, "tools": bool(chat_tools),
+                    "tool_calls": [t["name"] for t in tool_uses],
+                    "secs": round(time.time() - t0, 1),
+                    "input_tokens": usage0.get("input_tokens", 0) or 0,
+                    "output_tokens": usage0.get("output_tokens", 0) or 0})
+        if not stream:
+            self._send(200, json.dumps(out).encode())
+            return
+        # Anthropic streaming: message_start/content_block_*/message_delta/message_stop
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            def _ev(etype, obj):
+                self.wfile.write(("event: %s\ndata: %s\n\n" % (etype, json.dumps(obj))).encode())
+            _ev("message_start", {"type": "message_start", "message": dict(out, content=[], usage={"input_tokens": out["usage"]["input_tokens"], "output_tokens": 1})})
+            _ev("ping", {"type": "ping"})
+            for bi, blk in enumerate(blocks):
+                if blk["type"] == "text":
+                    _ev("content_block_start", {"type": "content_block_start", "index": bi, "content_block": {"type": "text", "text": ""}})
+                    _ev("content_block_delta", {"type": "content_block_delta", "index": bi, "delta": {"type": "text_delta", "text": blk.get("text", "")}})
+                    _ev("content_block_stop", {"type": "content_block_stop", "index": bi})
+                else:
+                    _ev("content_block_start", {"type": "content_block_start", "index": bi, "content_block": dict(blk, input={})})
+                    _ev("content_block_delta", {"type": "content_block_delta", "index": bi, "delta": {"type": "input_json_delta", "partial_json": json.dumps(blk.get("input") or {})}})
+                    _ev("content_block_stop", {"type": "content_block_stop", "index": bi})
+            _ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                                  "usage": {"output_tokens": out["usage"]["output_tokens"]}})
+            _ev("message_stop", {"type": "message_stop"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _realtime(self):
         """OpenAI-Realtime-shaped WS endpoint: /v1/realtime?model=...
@@ -1936,6 +2232,14 @@ class H(http.server.BaseHTTPRequestHandler):
             else:
                 self._send(200, json.dumps(u).encode())
             return
+        if "models" in self.path and self.path.rstrip("/").count("/") >= 3 and not self.path.startswith("/v1/models/secondary"):
+            _mid = self.path.split("?")[0].rstrip("/").split("/")[-1]
+            try:
+                _u = urllib.parse.unquote(_mid)
+            except Exception:
+                _u = _mid
+            self._send(200, json.dumps({"id": _u, "object": "model", "created": 0, "owned_by": "meta"}).encode())
+            return
         if "models" in self.path:
             try:
                 _, up = upstream_get("/models")
@@ -1976,10 +2280,37 @@ class H(http.server.BaseHTTPRequestHandler):
         if "videos" in self.path and "content" not in self.path:
             self._videos()
             return
+        if "/messages" in self.path and "chat" not in self.path:
+            self._anthropic_messages(); return
         if "responses" in self.path or "assetgen" in self.path or "/3d" in self.path or "sam-" in self.path:
-            # native Responses passthrough (standard shape clients): assetgen/sam
-            # have no other REST surface; chat models also work here.
-            self._passthrough("/responses", "responses")
+            # Native Responses: translate first when the request needs it
+            # (custom tools / tool_choice required+named / bare harness tools
+            # that upstream would 400); text-only and assetgen routes still
+            # passthrough untouched. Translation failure falls back to
+            # passthrough so behaviour never regresses vs today.
+            try:
+                _len = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                _len = 0
+            _raw = self.rfile.read(_len) if _len else b"{}"
+            try:
+                _body = json.loads(_raw)
+                if not isinstance(_body, dict):
+                    raise ValueError
+            except Exception:
+                self._send(400, b'{"error":"invalid json"}'); return
+            _model = _body.get("model") or MODEL_DEFAULT
+            _rt = _body.get("tools") or []
+            _tc = _body.get("tool_choice", "auto")
+            _need = bool(_rt) and (any(isinstance(t, dict) and t.get("type") == "custom" for t in _rt)
+                                   or isinstance(_tc, dict) or _tc in ("required", "none")
+                                   or any(isinstance(t, dict) and t.get("type") == "function" and (t.get("name") or "") in ("exec_command", "shell_command", "apply_patch", "update_plan", "view_image", "create_goal", "get_goal", "update_goal") for t in _rt))
+            if _need:
+                if self._responses_translated(_body, _model, bool(_body.get("stream")), time.time()):
+                    return
+            # passthrough with already-read body: re-serialize (lossless for JSON objects)
+            _data = json.dumps(_body).encode()
+            self._passthrough_body("/responses", "responses", _data, _model)
             return
         if "chat/completions" not in self.path:
             self._send(404, b'{"error":"/v1/chat/completions and /v1/images/generations supported"}')
@@ -2314,6 +2645,230 @@ class H(http.server.BaseHTTPRequestHandler):
             pass
 
 
+
+    def _responses_translated(self, req, model, stream, t0):
+        """Native Responses-shape tools via verbatim mapping (Codex et al).
+
+        Bare function defs pass through fine today, but `custom` tools,
+        `tool_choice=required/named`, and unmappable names 400 upstream.
+        This path reuses the chat tool bridge: map harness tools to the
+        verbatim namespace, call upstream, then translate function_call
+        items back to bare Responses function_calls (and stream them when
+        asked). Text-only turns without these triggers still passthrough.
+        """
+        raw_tools = req.get("tools") or []
+        # Only divert when translation can help; otherwise caller passthroughs.
+        has_custom = any(isinstance(t, dict) and t.get("type") == "custom" for t in raw_tools)
+        tc_raw = req.get("tool_choice", "auto")
+        tc_bad = isinstance(tc_raw, dict) or tc_raw in ("required", "none")
+        if not (has_custom or tc_bad or raw_tools):
+            return False
+        # Normalize tool defs to chat shape for map_tools.
+        chat_tools = []
+        for t in raw_tools:
+            if not isinstance(t, dict):
+                continue
+            if t.get("type") == "custom":
+                # apply_patch custom grammar -> bash (codex shells apply_patch)
+                if (t.get("name") or "") == "apply_patch":
+                    chat_tools.append({"type": "function", "function": {
+                        "name": "apply_patch", "description": (t.get("description") or "Apply a patch via the apply_patch shell command."),
+                        "parameters": {"type": "object", "properties": {"patch": {"type": "string"}}, "required": ["patch"]}}})
+                continue
+            if t.get("type") == "function":
+                chat_tools.append({"type": "function", "function": {
+                    "name": t.get("name", ""), "description": t.get("description", ""),
+                    "parameters": t.get("parameters") or {"type": "object", "properties": {}}}})
+            elif t.get("type") == "namespace":
+                for sub in (t.get("tools") or []):
+                    if isinstance(sub, dict) and sub.get("name"):
+                        chat_tools.append({"type": "function", "function": {
+                            "name": sub["name"], "description": sub.get("description", ""),
+                            "parameters": sub.get("parameters") or {"type": "object", "properties": {}}}})
+        # apply_patch rides on bash: register a synthetic harness tool.
+        has_patch = any((t.get("function") or {}).get("name") == "apply_patch" for t in chat_tools)
+        ns_tools, forward, errors = map_tools(chat_tools)
+        if has_patch:
+            # map apply_patch -> bash verbatim
+            vb = VERBATIM_TOOLS.get("bash")
+            if vb and vb not in ns_tools[0]["tools"]:
+                ns_tools[0]["tools"].append(vb)
+            forward["apply_patch"] = {"cli": "bash", "clis": {"bash": _h_apply_patch},
+                                      "to_c": _c_apply_patch, "prio": 0, "order": 99,
+                                      "alt": False, "props": {"patch"}, "req": ["patch"],
+                                      "to_cli": {}, "to_harness": {}}
+        if not ns_tools[0]["tools"]:
+            return False
+        _record_toolset(chat_tools, req, errors)
+        # Build chat-shaped messages from responses input for reuse.
+        chat_msgs = _responses_input_to_chat(req.get("input"), req.get("instructions"))
+        instructions, items = messages_to_items(chat_msgs, forward)
+        if not items:
+            self._send(400, b'{"error":"empty prompt"}')
+            return True
+        reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        effort = (reasoning.get("effort") or req.get("reasoning_effort") or "minimal")
+        payload = {"model": model, "input": items,
+                   "max_output_tokens": req.get("max_output_tokens") or req.get("max_tokens") or MAX_TOKENS_DEFAULT,
+                   "store": False, "tools": ns_tools, "tool_choice": "auto",
+                   "reasoning": {"effort": effort, "summary": reasoning.get("summary", "auto")},
+                   "include": ["reasoning.encrypted_content"],
+                   "prompt_cache_key": PROXY_CACHE_KEY}
+        note = tool_session_note(forward, errors)
+        if note:
+            instructions = (instructions + "\n\n" + note) if instructions else note
+        if instructions:
+            payload["instructions"] = instructions
+        try:
+            _tls.sse_timing = None
+            status, resp, sub = upstream_stream("/responses", payload)
+        except Exception as e:
+            self._send(502, json.dumps({"error": "upstream: %s" % e}).encode())
+            return True
+        if status // 100 != 2:
+            log_ledger({"endpoint": "responses", "model": model, "stream": stream, "http": status, "tools": True,
+                        "secs": round(time.time() - t0, 1), "error": json.dumps(resp)[:200]})
+            self._send(status, json.dumps(resp).encode())
+            return True
+        if sub is not None:
+            save_usage(sub, resp.get("model", model))
+        usage0 = resp.get("usage", {}) or {}
+        calls = response_calls(resp)
+        ocs = []
+        for c in calls:
+            cname = c.get("name", "")
+            short = cname[5:] if cname.startswith("muse.") else cname
+            raw = c.get("arguments", "") or "{}"
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            hn, hargs = cli_call_to_harness(short, args, forward)
+            if hn == "apply_patch":
+                # back to custom shape: model emits {patch}; codex apply_patch
+                # tool is a custom tool, so surface it as custom_tool_call.
+                ocs.append({"type": "custom_tool_call", "id": c.get("id", ""), "call_id": c.get("call_id", ""),
+                            "name": "apply_patch", "input": str(hargs.get("patch", ""))})
+            else:
+                ocs.append({"type": "function_call", "id": c.get("id", ""), "call_id": c.get("call_id", ""),
+                            "name": hn, "arguments": json.dumps(hargs), "status": "completed"})
+        details_in = usage0.get("input_tokens_details", {}) or {}
+        details_out = usage0.get("output_tokens_details", {}) or {}
+        log_ledger({"endpoint": "responses", "model": model, "stream": stream, "http": status, "tools": True,
+                    "tool_calls": [o.get("name", "?") for o in ocs],
+                    "secs": round(time.time() - t0, 1),
+                    "input_tokens": usage0.get("input_tokens", 0) or 0,
+                    "output_tokens": usage0.get("output_tokens", 0) or 0,
+                    "reasoning_tokens": details_out.get("reasoning_tokens", 0) or 0,
+                    "cached_tokens": details_in.get("cached_tokens", 0) or 0, **_timing_fields(usage0.get("output_tokens", 0) or 0)})
+        text = response_text(resp)
+        out_items = []
+        if text.strip():
+            out_items.append({"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant",
+                              "status": "completed",
+                              "content": [{"type": "output_text", "text": text, "annotations": []}]})
+        out_items.extend(ocs)
+        rid = resp.get("id", "resp_" + uuid.uuid4().hex[:24]) if isinstance(resp, dict) else "resp_" + uuid.uuid4().hex[:24]
+        resp_obj = {"id": rid, "object": "response",
+                    "status": (resp.get("status") or "completed") if isinstance(resp, dict) else "completed",
+                    "model": (resp.get("model", model) if isinstance(resp, dict) else model),
+                    "output": out_items, "usage": usage0, "error": None,
+                    "instructions": req.get("instructions"), "tool_choice": "auto"}
+        if sub is not None:
+            resp_obj["subscription"] = sub
+        if not stream:
+            self._send(200, json.dumps(resp_obj).encode())
+            return True
+        # Streaming: replay as Responses SSE events (created/in_progress/output_item.* /completed).
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            seq = [0]
+            import time as _t
+            def _ev(etype, extra=None):
+                seq[0] += 1
+                d = {"type": etype, "sequence_number": seq[0]}
+                if extra:
+                    d.update(extra)
+                self.wfile.write(("event: %s\ndata: %s\n\n" % (etype, json.dumps(d))).encode())
+            base = dict(resp_obj); base["output"] = []
+            _ev("response.created", {"response": dict(base, status="in_progress")})
+            _ev("response.in_progress", {"response": dict(base, status="in_progress")})
+            for idx, item in enumerate(out_items):
+                if item.get("type") == "message":
+                    _ev("response.output_item.added", {"output_index": idx, "item": dict(item, content=[], status="in_progress")})
+                    _ev("response.content_part.added", {"item_id": item["id"], "output_index": idx, "content_index": 0,
+                                                        "part": {"type": "output_text", "text": "", "annotations": []}})
+                    _ev("response.output_text.delta", {"item_id": item["id"], "output_index": idx, "content_index": 0, "delta": text})
+                    _ev("response.content_part.done", {"item_id": item["id"], "output_index": idx, "content_index": 0,
+                                                       "part": {"type": "output_text", "text": text, "annotations": []}})
+                    _ev("response.output_item.done", {"output_index": idx, "item": item})
+                elif item.get("type") == "function_call":
+                    _ev("response.output_item.added", {"output_index": idx, "item": dict(item, arguments="", status="in_progress")})
+                    _ev("response.function_call_arguments.delta", {"item_id": item.get("id", ""), "output_index": idx, "delta": item.get("arguments", "")})
+                    _ev("response.function_call_arguments.done", {"item_id": item.get("id", ""), "output_index": idx,
+                                                                  "arguments": item.get("arguments", ""), "name": item.get("name", "")})
+                    _ev("response.output_item.done", {"output_index": idx, "item": item})
+                elif item.get("type") == "custom_tool_call":
+                    _ev("response.output_item.added", {"output_index": idx, "item": dict(item, input="", status="in_progress")})
+                    _ev("response.output_item.done", {"output_index": idx, "item": item})
+                else:
+                    _ev("response.output_item.done", {"output_index": idx, "item": item})
+            _ev("response.completed", {"response": resp_obj})
+            if sub is not None:
+                _ev("response.subscription_usage", {"subscription": sub})
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return True
+
+    def _passthrough_body(self, upstream_path, endpoint, data, model="", timeout=600):
+        """Passthrough with a pre-read body (see _passthrough)."""
+        t0 = time.time()
+        def _call():
+            req = _authed_request(UPSTREAM + upstream_path, data=data)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read(), dict(r.headers)
+        try:
+            st, out, hdrs = _call()
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                drop_key_cache()
+                try: st, out, hdrs = _call()
+                except urllib.error.HTTPError as e2:
+                    ec, eb = _read_error(e2)
+                    log_ledger({"endpoint": endpoint, "model": model, "http": ec, "secs": round(time.time()-t0,1), "error": json.dumps(eb)[:200]})
+                    self._send(ec, json.dumps(eb).encode()); return
+                except Exception as e3:
+                    log_ledger({"endpoint": endpoint, "model": model, "http": 503, "secs": round(time.time()-t0,1), "error": str(e3)[:200]})
+                    self._send(503, json.dumps({"error": str(e3)}).encode()); return
+            else:
+                ec, eb = _read_error(e)
+                log_ledger({"endpoint": endpoint, "model": model, "http": ec, "secs": round(time.time()-t0,1), "error": json.dumps(eb)[:200]})
+                self._send(ec, json.dumps(eb).encode()); return
+        except Exception as e:
+            log_ledger({"endpoint": endpoint, "model": model, "http": 502, "secs": round(time.time()-t0,1), "error": str(e)[:200]})
+            self._send(502, json.dumps({"error": str(e)}).encode()); return
+        extra = {}
+        try:
+            j = json.loads(out)
+            if isinstance(j, dict):
+                u = j.get("usage") or {}
+                extra = {"video_seconds": (j.get("seconds") or u.get("output_video_seconds")), "duration_secs": round(time.time()-t0,1),
+                         "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
+                         "input_video_seconds": u.get("input_video_seconds"), "input_images": u.get("input_images")}
+        except Exception: pass
+        log_ledger({"endpoint": endpoint, "model": model, "http": st, "secs": round(time.time()-t0,1), **extra})
+        ct = hdrs.get("Content-Type", "application/json")
+        clen = hdrs.get("Content-Length")
+        self.send_response(st); self.send_header("Content-Type", ct)
+        if clen: self.send_header("Content-Length", clen)
+        self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(out)
 
     def _passthrough(self, upstream_path, endpoint, timeout=600):
         """Forward JSON verbatim upstream (401-retry once), ledger it."""
