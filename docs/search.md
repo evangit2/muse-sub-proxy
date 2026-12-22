@@ -26,8 +26,8 @@ override via `SUB_PROXY_SEARCH_MODEL` (non-`muse-*` ids map to
 Built-in providers are Exa/Firecrawl/Parallel/Tavily/TinyFish (+Claude
 Agent, Perplexity when connected) — no SearXNG. Use the
 [`opencode-web-providers`](https://github.com/d0nj/opencode-web-providers)
-plugin (registers custom search/fetch providers) — deployed here and in
-the this machine (`127.0.0.1:8920`):
+plugin (registers custom search/fetch providers), pointing its
+endpoints at this proxy's `/v1/search` and `/v1/web/fetch`:
 
 ```jsonc
 {

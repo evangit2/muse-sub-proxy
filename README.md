@@ -78,7 +78,7 @@ Details per area: [`docs/endpoints.md`](docs/endpoints.md) ·
 
 | Harness | How | Status |
 |---|---|---|
-| OpenCode (here + this machine) | `muse-sub` provider + `websearch.provider=muse-sub` via `opencode-web-providers` plugin | ✅ live |
+| OpenCode | `muse-sub` provider + `websearch.provider=muse-sub` via `opencode-web-providers` plugin | ✅ live |
 | Hermes | `providers.muse-sub.base_url`, `SEARXNG_URL=http://127.0.0.1:8920` | ✅ live |
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8920` | ✅ 10/10 tool battery |
 | Codex CLI | custom provider `wire_api="responses"` | ✅ exec + Live voice WS |
@@ -95,9 +95,9 @@ calls (501 — use WS) · hosted `file_search`/`computer_use`/`local_shell`
 
 ## Updating / deploys
 
-Three listeners run this file (localhost user service, Tailscale user
-service, VM netns system service). Deploy = copy `proxy.py` +
-`tools_muse.json` to each and restart; keep them byte-identical.
+Deploy: copy `proxy.py` + `tools_muse.json` to each listener and
+restart; keep copies byte-identical. Listener/bind specifics are
+deployment-local and intentionally not documented here.
 
 ## Notes & license
 

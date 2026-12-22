@@ -2256,7 +2256,7 @@ def _search_model(req):
 def _piper_synth(text, voice=""):
     """Synthesize WAV bytes via local piper-tts. Returns (wav_bytes, err)."""
     import shutil as _sh
-    exe = os.environ.get("SUB_PROXY_PIPER") or _sh.which("piper") or "piper"
+    exe = os.environ.get("SUB_PROXY_PIPER") or _sh.which("piper")
     voice_model = os.environ.get("SUB_PROXY_TTS_VOICE", "").strip()
     # Voice hint -> piper voice id: alloy/nova/shimmer/... map to en_US-lessac
     # (default male-ish) or amy (female); explicit piper ids pass through.

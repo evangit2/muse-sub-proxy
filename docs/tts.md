@@ -28,5 +28,6 @@ first use (HF `rhasspy/piper-voices`). OpenAI voice names map:
 to mp3). `speed` is accepted and ignored (Piper has no speed param
 wired). Ledgered as `audio/speech` (chars, format, audio_secs, bytes).
 Honest **501** when `SUB_PROXY_TTS≠1`, **502** with reason on failure.
-Verified live on host, Tailscale, and the VM netns (netns runs a
-copied Piper+CPython under `/opt` — `musesub` can't traverse `~/.local`).
+Verified live on every listener (the sandbox listener runs a
+copied Piper+CPython under `/opt` — its service user can't traverse
+`~/.local`).

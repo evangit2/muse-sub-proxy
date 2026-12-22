@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Add a "Muse Code" row to OpenMausBot's Settings -> AI limits panel.
 
-Source: freshest of the host proxy's /v1/usage/live (polls Meta) and the
-VM-facing proxy's /v1/usage/summary (last meter it saw). MUSE_USAGE_URL may
-list several URLs, comma-separated.
+Source: freshest of the proxy URLs in MUSE_USAGE_URL (comma-separated;
+default http://127.0.0.1:8920/v1/usage/live).
 Idempotent; re-run after every OpenMausBot update (updates replace dist-server).
 Also adds a `museCode` engine entry to config.json if none exists, so the
 account list includes it. A restart of OpenMausBot applies both.
@@ -64,7 +63,7 @@ def patch_js():
     print("plan-usage.js: patched")
 
 
-BUNDLE_FN = r"""/* muse-meter-patch v2 */async function fetchMuse(account2){const urls=(process.env.MUSE_USAGE_URL||"http://127.0.0.1:8920/v1/usage/live,http://127.0.0.1:8920/v1/usage/summary").split(",");const got=await Promise.all(urls.map(async(u)=>{try{const r=await globalThis.fetch(u.trim(),{headers:{Accept:"application/json"},signal:AbortSignal.timeout(8e3)});if(!r.ok)return null;const b=await r.json(),m=b&&(b.meter||b);return m&&m.subscription?m:null}catch{return null}}));const ms=got.filter(Boolean).sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));const m=ms[0];if(!m)return errorRow(account2,"Could not reach muse-sub-proxy");const s=m.subscription;const w=(v)=>v&&typeof v.used_percent==="number"?openWindow(v.used_percent,typeof v.resets_at==="number"?new Date(v.resets_at*1e3).toISOString():null):closedWindow();const st=typeof m.updated_at==="number"?(m.live?" · live ":" · last report ")+new Date(m.updated_at*1e3).toISOString().slice(5,16).replace("T"," ")+" UTC":"";return okRow(account2,{plan:(m.model||"Muse")+st,fiveHour:w(s.window),weekly:w(s.weekly),extra:[],models:[]})}"""
+BUNDLE_FN = r"""/* muse-meter-patch v2 */async function fetchMuse(account2){const urls=(process.env.MUSE_USAGE_URL||"http://127.0.0.1:8920/v1/usage/live").split(",");const got=await Promise.all(urls.map(async(u)=>{try{const r=await globalThis.fetch(u.trim(),{headers:{Accept:"application/json"},signal:AbortSignal.timeout(8e3)});if(!r.ok)return null;const b=await r.json(),m=b&&(b.meter||b);return m&&m.subscription?m:null}catch{return null}}));const ms=got.filter(Boolean).sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));const m=ms[0];if(!m)return errorRow(account2,"Could not reach muse-sub-proxy");const s=m.subscription;const w=(v)=>v&&typeof v.used_percent==="number"?openWindow(v.used_percent,typeof v.resets_at==="number"?new Date(v.resets_at*1e3).toISOString():null):closedWindow();const st=typeof m.updated_at==="number"?(m.live?" · live ":" · last report ")+new Date(m.updated_at*1e3).toISOString().slice(5,16).replace("T"," ")+" UTC":"";return okRow(account2,{plan:(m.model||"Muse")+st,fiveHour:w(s.window),weekly:w(s.weekly),extra:[],models:[]})}"""
 
 
 def patch_bundle():
